@@ -1,0 +1,49 @@
+//! Developer tooling and remote inspection for Lumina UIs.
+//!
+//! `lumina-devtools` provides transport adapters that expose Lumina's inspector
+//! API to external tools over WebSocket or WASM bridge. It sits between the
+//! `lumina` core (which produces widget tree snapshots and events) and frontends
+//! like Lumina Builder, browser DevTools extensions, or CLI debuggers.
+//!
+//! # Architecture
+//!
+//! ```text
+//! Frontends (Lumina Builder, browser extension, CLI)
+//!     │
+//!     ▼
+//! lumina-devtools (this crate)
+//! ├── protocol    ── JSON message format
+//! ├── websocket   ── WebSocket server adapter
+//! └── wasm_bridge ── WASM/JS bridge adapter
+//!     │
+//!     ▼
+//! lumina core (Inspector, ViewTree, InspectorData)
+//! ```
+//!
+//! # Quick Start
+//!
+//! ```ignore
+//! use lumina_devtools::DevToolsServer;
+//!
+//! // In your Lumina app setup:
+//! let mut devtools = DevToolsServer::new(9229);
+//! devtools.start().expect("failed to start devtools server");
+//!
+//! // In your render loop:
+//! devtools.broadcast_snapshot(&view_tree);
+//! devtools.process_commands(|cmd| {
+//!     match cmd {
+//!         InspectorCommand::Highlight { id } => { /* highlight node */ }
+//!         InspectorCommand::Select { id } => { /* select node */ }
+//!         _ => {}
+//!     }
+//! });
+//! ```
+
+pub mod protocol;
+
+#[cfg(feature = "websocket")]
+pub mod websocket;
+
+#[cfg(feature = "wasm-bridge")]
+pub mod wasm_bridge;
