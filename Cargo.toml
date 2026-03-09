@@ -14,7 +14,7 @@ name = "lumina_devtools"
 path = "src/lib.rs"
 
 [dependencies]
-lumina = { path = "../lumina" }
+lumina = { path = "../lumina", features = ["dev-tools"] }
 
 # Serialization for the inspector protocol
 serde = { version = "1", features = ["derive"] }
@@ -28,8 +28,9 @@ log = "0.4"
 
 # WASM bridge (optional, only meaningful on wasm32 targets)
 wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
 
 [features]
 default = ["websocket"]
 websocket = []
-wasm-bridge = ["dep:wasm-bindgen"]
+wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]

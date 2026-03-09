@@ -15,15 +15,378 @@
 //! │          │ ◄──command───    │              │                │      │
 //! └──────────┘                  └──────────────┘                └──────┘
 //! ```
+//!
+//! # Example
+//!
+//! ```ignore
+//! use lumina_devtools::DevToolsServer;
+//!
+//! let mut devtools = DevToolsServer::new(9229);
+//! devtools.start().expect("failed to start devtools server");
+//!
+//! // In your render loop:
+//! devtools.broadcast_snapshot(&view_tree);
+//! devtools.process_commands(|cmd| {
+//!     // handle commands from external tools
+//! });
+//! ```
 
-// TODO: Implement WebSocket server
-//
-// Implementation plan:
-// 1. DevToolsServer::new(port) — creates the server config
-// 2. DevToolsServer::start() — spawns a background thread with a TcpListener,
-//    upgrades connections to WebSocket via tungstenite
-// 3. DevToolsServer::broadcast_snapshot(&ViewTree) — serializes a WidgetSnapshot
-//    from the ViewTree and sends to all connected clients
-// 4. DevToolsServer::process_commands(callback) — drains the command channel
-//    and calls the callback for each InspectorCommand received
-// 5. Connection tracking — maintain a list of connected clients, remove on disconnect
+use std::io::ErrorKind;
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use log::{debug, error, info, warn};
+use tungstenite::Error as WsError;
+use tungstenite::{Message, WebSocket};
+
+use crate::protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
+use lumina::layout::ViewTree;
+use lumina::tools::InspectorEvent as LuminaEvent;
+
+/// Errors returned by [`DevToolsServer::start`].
+#[derive(Debug)]
+pub enum DevToolsError {
+    /// Failed to bind to the specified port.
+    BindFailed(std::io::Error),
+    /// The server is already running.
+    AlreadyRunning,
+}
+
+impl std::fmt::Display for DevToolsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BindFailed(e) => write!(f, "failed to bind devtools server: {}", e),
+            Self::AlreadyRunning => write!(f, "devtools server is already running"),
+        }
+    }
+}
+
+impl std::error::Error for DevToolsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BindFailed(e) => Some(e),
+            Self::AlreadyRunning => None,
+        }
+    }
+}
+
+/// A WebSocket server that exposes Lumina's inspector API to external tools.
+///
+/// The server runs on a background thread and communicates with the main
+/// render loop via channels. Call [`broadcast_snapshot`](Self::broadcast_snapshot)
+/// to push tree state to connected tools, and
+/// [`process_commands`](Self::process_commands) to drain inbound commands.
+pub struct DevToolsServer {
+    port: u16,
+    /// Sender for outbound messages (main → WS thread → clients).
+    outbound_tx: Option<Sender<String>>,
+    /// Receiver for inbound commands (WS thread → main).
+    inbound_rx: Option<Receiver<InspectorCommand>>,
+    /// Handle to the background server thread.
+    server_handle: Option<thread::JoinHandle<()>>,
+    /// Shared flag to signal the background thread to stop.
+    running: Arc<Mutex<bool>>,
+}
+
+impl DevToolsServer {
+    /// Creates a new devtools server configured for the given port.
+    ///
+    /// Does not start listening until [`start`](Self::start) is called.
+    pub fn new(port: u16) -> Self {
+        Self {
+            port,
+            outbound_tx: None,
+            inbound_rx: None,
+            server_handle: None,
+            running: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    /// Starts the WebSocket server on a background thread.
+    ///
+    /// Binds to `127.0.0.1:{port}` and begins accepting connections.
+    /// Returns an error if the port is already in use or the server
+    /// is already running.
+    pub fn start(&mut self) -> Result<(), DevToolsError> {
+        if *self.running.lock().unwrap() {
+            return Err(DevToolsError::AlreadyRunning);
+        }
+
+        let listener =
+            TcpListener::bind(("127.0.0.1", self.port)).map_err(DevToolsError::BindFailed)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(DevToolsError::BindFailed)?;
+
+        let (outbound_tx, outbound_rx) = mpsc::channel::<String>();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<InspectorCommand>();
+
+        self.outbound_tx = Some(outbound_tx);
+        self.inbound_rx = Some(inbound_rx);
+
+        *self.running.lock().unwrap() = true;
+        let running = Arc::clone(&self.running);
+        let port = self.port;
+
+        let handle = thread::Builder::new()
+            .name("lumina-devtools-ws".into())
+            .spawn(move || {
+                info!("DevTools server listening on ws://127.0.0.1:{}", port);
+                server_loop(listener, outbound_rx, inbound_tx, running);
+                info!("DevTools server stopped");
+            })
+            .map_err(DevToolsError::BindFailed)?;
+
+        self.server_handle = Some(handle);
+        Ok(())
+    }
+
+    /// Returns the port this server is configured to listen on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns `true` if the server is currently running.
+    pub fn is_running(&self) -> bool {
+        *self.running.lock().unwrap()
+    }
+
+    /// Serializes the current widget tree and broadcasts it to all connected clients.
+    ///
+    /// Takes a snapshot from the `ViewTree`, converts it to the wire protocol
+    /// format, and sends it to the background thread for distribution. This
+    /// call does not block on network I/O.
+    pub fn broadcast_snapshot(&self, view_tree: &ViewTree) {
+        let Some(tx) = &self.outbound_tx else { return };
+
+        let snapshot: WidgetSnapshot = view_tree.snapshot().into();
+        let msg = ProtocolMessage::Snapshot { root: snapshot };
+
+        match serde_json::to_string(&msg) {
+            Ok(json) => {
+                let _ = tx.send(json);
+            }
+            Err(e) => {
+                warn!("Failed to serialize snapshot: {}", e);
+            }
+        }
+    }
+
+    /// Broadcasts an inspector event to all connected clients.
+    pub fn broadcast_event(&self, event: LuminaEvent) {
+        let Some(tx) = &self.outbound_tx else { return };
+
+        let wire_event: InspectorEvent = event.into();
+        let msg = ProtocolMessage::Event(wire_event);
+
+        match serde_json::to_string(&msg) {
+            Ok(json) => {
+                let _ = tx.send(json);
+            }
+            Err(e) => {
+                warn!("Failed to serialize event: {}", e);
+            }
+        }
+    }
+
+    /// Drains all pending commands from connected tools and passes each
+    /// to the callback.
+    ///
+    /// Call this once per frame in your render/event loop.
+    pub fn process_commands(&self, mut callback: impl FnMut(InspectorCommand)) {
+        let Some(rx) = &self.inbound_rx else { return };
+
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => callback(cmd),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    warn!("DevTools command channel disconnected");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Stops the server and joins the background thread.
+    pub fn stop(&mut self) {
+        *self.running.lock().unwrap() = false;
+        // Drop the outbound sender to unblock the background thread
+        self.outbound_tx.take();
+        self.inbound_rx.take();
+
+        if let Some(handle) = self.server_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DevToolsServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Background thread: accepts WebSocket connections, broadcasts outbound
+/// messages, and forwards inbound commands to the main thread.
+fn server_loop(
+    listener: TcpListener,
+    outbound_rx: Receiver<String>,
+    inbound_tx: Sender<InspectorCommand>,
+    running: Arc<Mutex<bool>>,
+) {
+    let mut clients: Vec<WebSocket<TcpStream>> = Vec::new();
+    let mut last_snapshot: Option<String> = None;
+
+    loop {
+        if !*running.lock().unwrap() {
+            break;
+        }
+
+        // 1. Accept new connections (non-blocking)
+        accept_new_clients(&listener, &mut clients, &last_snapshot);
+
+        // 2. Drain outbound channel, broadcast to all clients
+        while let Ok(json) = outbound_rx.try_recv() {
+            // Track the latest snapshot for new clients
+            if json.contains("\"type\":\"Snapshot\"") {
+                last_snapshot = Some(json.clone());
+            }
+            broadcast(&mut clients, &json);
+        }
+
+        // 3. Read inbound messages from clients
+        read_client_messages(&mut clients, &inbound_tx);
+
+        // Brief sleep to avoid busy-spinning
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Close all client connections gracefully
+    for mut ws in clients {
+        let _ = ws.close(None);
+        // Flush the close frame
+        let _ = ws.flush();
+    }
+}
+
+/// Accepts new TCP connections and upgrades them to WebSocket.
+fn accept_new_clients(
+    listener: &TcpListener,
+    clients: &mut Vec<WebSocket<TcpStream>>,
+    last_snapshot: &Option<String>,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                debug!("New connection from {}", addr);
+
+                // Handshake requires blocking I/O
+                if stream.set_nonblocking(false).is_err() {
+                    warn!("Failed to set stream blocking for handshake");
+                    continue;
+                }
+
+                match tungstenite::accept(stream) {
+                    Ok(mut ws) => {
+                        // Send the last snapshot so the new client starts with current state
+                        if let Some(snapshot_json) = last_snapshot {
+                            let _ = ws.send(Message::Text(snapshot_json.clone().into()));
+                        }
+
+                        // Switch to non-blocking for the polling loop
+                        if ws.get_ref().set_nonblocking(true).is_err() {
+                            warn!("Failed to set stream non-blocking after handshake");
+                            continue;
+                        }
+
+                        info!("DevTools client connected: {}", addr);
+                        clients.push(ws);
+                    }
+                    Err(e) => {
+                        warn!("WebSocket handshake failed: {}", e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => {
+                error!("Accept error: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+/// Sends a JSON message to all connected clients, removing disconnected ones.
+fn broadcast(clients: &mut Vec<WebSocket<TcpStream>>, json: &str) {
+    clients.retain_mut(|ws| match ws.send(Message::Text(json.to_owned().into())) {
+        Ok(()) => true,
+        Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+            info!("Client disconnected during broadcast");
+            false
+        }
+        Err(WsError::Io(e)) if e.kind() == ErrorKind::BrokenPipe => {
+            info!("Client disconnected (broken pipe)");
+            false
+        }
+        Err(e) => {
+            warn!("Broadcast error: {}", e);
+            false
+        }
+    });
+}
+
+/// Reads messages from all clients, forwarding commands to the main thread.
+fn read_client_messages(
+    clients: &mut Vec<WebSocket<TcpStream>>,
+    inbound_tx: &Sender<InspectorCommand>,
+) {
+    let mut disconnected = Vec::new();
+
+    for (i, ws) in clients.iter_mut().enumerate() {
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => match serde_json::from_str::<ProtocolMessage>(&text) {
+                    Ok(ProtocolMessage::Command(cmd)) => {
+                        debug!("Received command: {:?}", cmd);
+                        let _ = inbound_tx.send(cmd);
+                    }
+                    Ok(_) => {
+                        debug!("Ignoring non-command message from client");
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse message: {}", e);
+                    }
+                },
+                Ok(Message::Close(_)) => {
+                    info!("Client sent close frame");
+                    disconnected.push(i);
+                    break;
+                }
+                Ok(Message::Ping(data)) => {
+                    let _ = ws.send(Message::Pong(data));
+                }
+                Ok(_) => {} // ignore binary, pong, etc.
+                Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                    disconnected.push(i);
+                    break;
+                }
+                Err(e) => {
+                    warn!("Read error: {}", e);
+                    disconnected.push(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Remove disconnected clients in reverse order to preserve indices
+    for i in disconnected.into_iter().rev() {
+        info!("Removing disconnected client");
+        clients.swap_remove(i);
+    }
+}

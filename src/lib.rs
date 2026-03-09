@@ -47,3 +47,10 @@ pub mod websocket;
 
 #[cfg(feature = "wasm-bridge")]
 pub mod wasm_bridge;
+
+// Re-export protocol types at crate root for convenience
+pub use protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
+
+// Re-export the primary WebSocket server API
+#[cfg(feature = "websocket")]
+pub use websocket::{DevToolsError, DevToolsServer};
