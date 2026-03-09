@@ -1,0 +1,70 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+`lumina-devtools` is a transport layer that exposes Lumina's in-process inspector API to external tools over WebSocket or WASM bridge. It does not reimplement inspection — it bridges the data that `lumina` core already provides (`Inspector`, `InspectorData`, `ViewTree` query APIs) to frontends like Lumina Builder, browser DevTools extensions, or CLI debuggers.
+
+## Build & Run
+
+```bash
+cargo build                          # build (library crate, no binary)
+cargo test                           # run tests
+cargo clippy                         # lint
+cargo fmt --check                    # check formatting
+cargo build --features wasm-bridge   # build with WASM bridge (requires wasm32 target)
+```
+
+**Requires sibling checkout** of `lumina` at `../lumina` (path dependency in Cargo.toml).
+
+Rust edition 2024, minimum toolchain version 1.88.
+
+## Architecture
+
+```
+Frontends (Lumina Builder, browser extension, CLI)
+    │
+    ▼
+lumina-devtools (this crate)
+├── protocol    ── WidgetSnapshot, InspectorEvent, InspectorCommand, ProtocolMessage
+├── websocket   ── WebSocket server on background thread (feature: websocket, default)
+└── wasm_bridge ── wasm-bindgen exports for JS (feature: wasm-bridge, off by default)
+    │
+    ▼
+lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent, InspectorCommand)
+```
+
+### Module Responsibilities
+
+- **`protocol`** — Transport-agnostic JSON message types. No I/O, no threads, just serde types. This is the contract between apps and tools.
+- **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`.
+- **`wasm_bridge`** — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions inspecting canvas-rendered Lumina apps. Only compiled on `wasm32` targets.
+
+### Key Types
+
+- `WidgetSnapshot` — recursive tree node: id, type_name, display_label, bounds, padding, margin, children
+- `InspectorEvent` — push diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
+- `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`
+- `ProtocolMessage` — tagged union wrapping commands, snapshots, and events for the wire
+
+### Relationship to Sibling Crates
+
+- **`lumina`** — provides `Inspector`, `InspectorData`, `ViewTree` query APIs, `WidgetSnapshot`, `InspectorEvent`, `InspectorCommand` (in `src/tools/inspector_protocol.rs`). This crate re-exports and transports those types.
+- **`lumina-builder`** — primary consumer. Its "live connect" mode connects to a running app via the WebSocket adapter to show the live widget tree and enable bidirectional inspection.
+- **`lumina-ui`** — no direct dependency.
+
+## Dependencies
+
+- `lumina` — local path dependency (`../lumina`), provides inspector types and ViewTree
+- `serde` / `serde_json` — protocol serialization
+- `tungstenite` — WebSocket implementation (feature-gated on `websocket`)
+- `wasm-bindgen` — JS interop (feature-gated on `wasm-bridge`, wasm32 only)
+- `log` — logging
+
+## Design Constraints
+
+- All protocol types must be `Serialize + Deserialize` and transport-agnostic
+- The WebSocket server must never block the main render thread (background thread + channels)
+- Default port 9229 (matches Node.js inspector convention), configurable via `DevToolsServer::new(port)`
+- Zero overhead for apps that don't depend on this crate — inspection is strictly opt-in
