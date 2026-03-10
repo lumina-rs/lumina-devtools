@@ -1,0 +1,305 @@
+//! Async WebSocket client that connects to a running Lumina app's devtools.
+//!
+//! This is the inverse of `websocket.rs` (which is a server apps embed).
+//! The MCP server uses this to query the widget tree and send commands.
+
+use std::sync::Arc;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{Mutex, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::protocol::{InspectorCommand, ProtocolMessage, WidgetSnapshot};
+
+/// Errors from the devtools WebSocket client.
+#[derive(Debug)]
+pub enum ClientError {
+    /// Failed to connect to the devtools WebSocket.
+    ConnectionFailed(String),
+    /// Failed to send a message.
+    SendFailed(String),
+    /// Failed to receive or parse a message.
+    ReceiveFailed(String),
+    /// No snapshot is available (app hasn't sent one yet).
+    NoSnapshot,
+    /// Element not found in the widget tree.
+    ElementNotFound(u64),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectionFailed(msg) => write!(f, "connection failed: {msg}"),
+            Self::SendFailed(msg) => write!(f, "send failed: {msg}"),
+            Self::ReceiveFailed(msg) => write!(f, "receive failed: {msg}"),
+            Self::NoSnapshot => write!(f, "no widget tree snapshot available"),
+            Self::ElementNotFound(id) => write!(f, "element not found: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// Shared state for the WebSocket connection.
+struct ClientState {
+    /// The most recent widget tree snapshot.
+    snapshot: Option<WidgetSnapshot>,
+    /// Pending snapshot request (fulfilled when the next snapshot arrives).
+    pending_snapshot: Option<oneshot::Sender<WidgetSnapshot>>,
+}
+
+/// Async WebSocket client to a running Lumina app's devtools server.
+pub struct DevToolsClient {
+    state: Arc<Mutex<ClientState>>,
+    cmd_tx: tokio::sync::mpsc::Sender<String>,
+}
+
+impl DevToolsClient {
+    /// Connects to a Lumina app's devtools WebSocket.
+    pub async fn connect(url: &str) -> Result<Self, ClientError> {
+        let (ws_stream, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| ClientError::ConnectionFailed(e.to_string()))?;
+
+        let (mut ws_sink, mut ws_stream_rx) = ws_stream.split();
+
+        let state = Arc::new(Mutex::new(ClientState {
+            snapshot: None,
+            pending_snapshot: None,
+        }));
+
+        // Channel for sending messages to the WebSocket
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(32);
+
+        // Spawn task to forward outbound messages
+        let sink_handle = tokio::spawn(async move {
+            while let Some(msg) = cmd_rx.recv().await {
+                if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Spawn task to read inbound messages
+        let read_state = Arc::clone(&state);
+        let read_handle = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_stream_rx.next().await {
+                if let Message::Text(text) = msg {
+                    let text: &str = &text;
+                    if let Ok(protocol_msg) = serde_json::from_str::<ProtocolMessage>(text) {
+                        match protocol_msg {
+                            ProtocolMessage::Snapshot { root } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_snapshot.take() {
+                                    let _ = tx.send(root.clone());
+                                }
+                                st.snapshot = Some(root);
+                            }
+                            ProtocolMessage::Event(_event) => {
+                                // Events could invalidate the cached snapshot.
+                                // For now, we re-request on demand.
+                            }
+                            ProtocolMessage::Command(_) => {
+                                // Ignore commands (we're the client, not the app)
+                            }
+                        }
+                    }
+                }
+            }
+            // Connection closed — mark state
+            drop(sink_handle);
+        });
+
+        // Detach the read task
+        drop(read_handle);
+
+        Ok(Self { state, cmd_tx })
+    }
+
+    /// Requests a fresh snapshot from the app and waits for it.
+    pub async fn request_snapshot(&self) -> Result<WidgetSnapshot, ClientError> {
+        let (tx, rx) = oneshot::channel();
+
+        {
+            let mut state = self.state.lock().await;
+            state.pending_snapshot = Some(tx);
+        }
+
+        // Send RequestSnapshot command
+        let cmd = ProtocolMessage::Command(InspectorCommand::RequestSnapshot);
+        let json =
+            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        self.cmd_tx
+            .send(json)
+            .await
+            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
+
+        // Wait for snapshot response (with timeout)
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                // Timeout — check if we have a cached snapshot
+                let state = self.state.lock().await;
+                state.snapshot.clone().ok_or(ClientError::NoSnapshot)
+            }
+        }
+    }
+
+    /// Returns the cached snapshot, or requests one if none is cached.
+    pub async fn get_snapshot(&self) -> Result<WidgetSnapshot, ClientError> {
+        {
+            let state = self.state.lock().await;
+            if let Some(ref snapshot) = state.snapshot {
+                return Ok(snapshot.clone());
+            }
+        }
+        self.request_snapshot().await
+    }
+
+    /// Sends a highlight command to the app.
+    pub async fn highlight(&self, id: u64) -> Result<(), ClientError> {
+        let cmd = ProtocolMessage::Command(InspectorCommand::Highlight { id });
+        let json =
+            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        self.cmd_tx
+            .send(json)
+            .await
+            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Sends a select command to the app.
+    pub async fn select(&self, id: u64) -> Result<(), ClientError> {
+        let cmd = ProtocolMessage::Command(InspectorCommand::Select { id });
+        let json =
+            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        self.cmd_tx
+            .send(json)
+            .await
+            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Finds an element by ID in a widget tree, returning its snapshot.
+pub fn find_element(tree: &WidgetSnapshot, id: u64) -> Option<&WidgetSnapshot> {
+    if tree.id == id {
+        return Some(tree);
+    }
+    for child in &tree.children {
+        if let Some(found) = find_element(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Finds an element by display label (case-insensitive partial match).
+pub fn find_element_by_label<'a>(
+    tree: &'a WidgetSnapshot,
+    label: &str,
+) -> Option<&'a WidgetSnapshot> {
+    let label_lower = label.to_lowercase();
+    find_element_by_predicate(tree, &|node: &WidgetSnapshot| {
+        node.display_label.to_lowercase().contains(&label_lower)
+    })
+}
+
+/// Finds an element by type name (case-insensitive).
+pub fn find_element_by_type<'a>(
+    tree: &'a WidgetSnapshot,
+    type_name: &str,
+) -> Option<&'a WidgetSnapshot> {
+    let type_lower = type_name.to_lowercase();
+    find_element_by_predicate(tree, &|node: &WidgetSnapshot| {
+        node.type_name.to_lowercase() == type_lower
+    })
+}
+
+fn find_element_by_predicate<'a>(
+    tree: &'a WidgetSnapshot,
+    predicate: &dyn Fn(&WidgetSnapshot) -> bool,
+) -> Option<&'a WidgetSnapshot> {
+    if predicate(tree) {
+        return Some(tree);
+    }
+    for child in &tree.children {
+        if let Some(found) = find_element_by_predicate(child, predicate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Returns the center point of a widget's bounds [x, y, w, h].
+pub fn element_center(bounds: &[f32; 4]) -> (f32, f32) {
+    (bounds[0] + bounds[2] / 2.0, bounds[1] + bounds[3] / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tree() -> WidgetSnapshot {
+        WidgetSnapshot {
+            id: 1,
+            type_name: "Column".into(),
+            display_label: "root".into(),
+            bounds: [0.0, 0.0, 400.0, 300.0],
+            padding: [0.0; 4],
+            margin: [0.0; 4],
+            children: vec![
+                WidgetSnapshot {
+                    id: 2,
+                    type_name: "Button".into(),
+                    display_label: "Save".into(),
+                    bounds: [10.0, 10.0, 100.0, 40.0],
+                    padding: [4.0, 8.0, 4.0, 8.0],
+                    margin: [0.0; 4],
+                    children: vec![],
+                },
+                WidgetSnapshot {
+                    id: 3,
+                    type_name: "Button".into(),
+                    display_label: "Cancel".into(),
+                    bounds: [120.0, 10.0, 100.0, 40.0],
+                    padding: [4.0, 8.0, 4.0, 8.0],
+                    margin: [0.0; 4],
+                    children: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn find_by_id() {
+        let tree = sample_tree();
+        assert_eq!(find_element(&tree, 2).unwrap().display_label, "Save");
+        assert_eq!(find_element(&tree, 3).unwrap().display_label, "Cancel");
+        assert!(find_element(&tree, 99).is_none());
+    }
+
+    #[test]
+    fn find_by_label() {
+        let tree = sample_tree();
+        assert_eq!(find_element_by_label(&tree, "save").unwrap().id, 2);
+        assert_eq!(find_element_by_label(&tree, "Cancel").unwrap().id, 3);
+        assert!(find_element_by_label(&tree, "nonexistent").is_none());
+    }
+
+    #[test]
+    fn find_by_type() {
+        let tree = sample_tree();
+        // Returns the first match
+        assert_eq!(find_element_by_type(&tree, "button").unwrap().id, 2);
+        assert_eq!(find_element_by_type(&tree, "column").unwrap().id, 1);
+    }
+
+    #[test]
+    fn center_computation() {
+        let (cx, cy) = element_center(&[10.0, 20.0, 100.0, 40.0]);
+        assert!((cx - 60.0).abs() < 0.001);
+        assert!((cy - 40.0).abs() < 0.001);
+    }
+}

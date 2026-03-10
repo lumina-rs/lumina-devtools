@@ -13,6 +13,11 @@ rust-version = "1.88"
 name = "lumina_devtools"
 path = "src/lib.rs"
 
+[[bin]]
+name = "lumina-mcp"
+path = "src/bin/lumina_mcp.rs"
+required-features = ["mcp"]
+
 [dependencies]
 lumina = { path = "../lumina", features = ["dev-tools"] }
 
@@ -30,7 +35,33 @@ log = "0.4"
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
 
+# MCP server dependencies (optional, behind "mcp" feature)
+rmcp = { version = "1.1", features = ["server", "macros", "transport-io"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "process", "time", "sync"], optional = true }
+tokio-tungstenite = { version = "0.28", optional = true }
+enigo = { version = "0.6", optional = true }
+futures-util = { version = "0.3", optional = true }
+base64 = { version = "0.22", optional = true }
+tempfile = { version = "3", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+schemars = { version = "1", optional = true }
+anyhow = { version = "1", optional = true }
+
 [features]
 default = ["websocket"]
 websocket = []
 wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]
+mcp = [
+    "dep:rmcp",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:enigo",
+    "dep:futures-util",
+    "dep:base64",
+    "dep:tempfile",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:schemars",
+    "dep:anyhow",
+]

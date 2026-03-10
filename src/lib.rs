@@ -48,6 +48,9 @@ pub mod websocket;
 #[cfg(feature = "wasm-bridge")]
 pub mod wasm_bridge;
 
+#[cfg(feature = "mcp")]
+pub mod mcp;
+
 // Re-export protocol types at crate root for convenience
 pub use protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
 
