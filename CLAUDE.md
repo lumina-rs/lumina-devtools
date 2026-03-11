@@ -68,3 +68,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 - The WebSocket server must never block the main render thread (background thread + channels)
 - Default port 9229 (matches Node.js inspector convention), configurable via `DevToolsServer::new(port)`
 - Zero overhead for apps that don't depend on this crate — inspection is strictly opt-in
+
+## Git Worktrees
+
+**Worktrees must be created in `<workspace>/` as siblings to the real project directories.** The lumina projects (`lumina`, `lumina-ui`, `lumina-devtools`, `lumina-bevy`, `lumina-builder`, `lumina-orbital`, etc.) depend on each other via relative `path = "../lumina"` style paths in their `Cargo.toml` files. If a worktree is created in a nested or unrelated directory, these relative paths will break and the project won't compile.
