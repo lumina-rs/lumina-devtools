@@ -38,6 +38,33 @@ pub struct WidgetSnapshot {
     pub margin: [f32; 4],
     /// Child widgets.
     pub children: Vec<WidgetSnapshot>,
+
+    // === Accessibility attributes ===
+
+    /// Semantic role (e.g., "Button", "Tab", "MenuItem"). Absent for generic containers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Accessibility label set by the widget author.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Text content rendered by this view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Current value (sliders, text fields).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Whether the element is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// Whether the element is expanded (menus, accordions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// Whether the element is selected (tabs, list items).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// Whether the element is checked (checkboxes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
 }
 
 /// Per-frame rendering performance data from the compositor.
@@ -163,6 +190,14 @@ impl From<LuminaSnapshot> for WidgetSnapshot {
             padding: s.padding,
             margin: s.margin,
             children: s.children.into_iter().map(Into::into).collect(),
+            role: s.role,
+            label: s.label,
+            text: s.text,
+            value: s.value,
+            disabled: s.disabled,
+            expanded: s.expanded,
+            selected: s.selected,
+            checked: s.checked,
         }
     }
 }
@@ -177,6 +212,14 @@ impl From<WidgetSnapshot> for LuminaSnapshot {
             padding: s.padding,
             margin: s.margin,
             children: s.children.into_iter().map(Into::into).collect(),
+            role: s.role,
+            label: s.label,
+            text: s.text,
+            value: s.value,
+            disabled: s.disabled,
+            expanded: s.expanded,
+            selected: s.selected,
+            checked: s.checked,
         }
     }
 }
@@ -293,7 +336,23 @@ mod tests {
                 padding: [0.0; 4],
                 margin: [0.0; 4],
                 children: vec![],
+                role: None,
+                label: Some("Submit".to_string()),
+                text: Some("Submit".to_string()),
+                value: None,
+                disabled: None,
+                expanded: None,
+                selected: None,
+                checked: None,
             }],
+            role: Some("Button".to_string()),
+            label: Some("Submit".to_string()),
+            text: None,
+            value: None,
+            disabled: None,
+            expanded: None,
+            selected: None,
+            checked: None,
         }
     }
 
