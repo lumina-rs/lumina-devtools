@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol::{InspectorCommand, ProtocolMessage, WidgetSnapshot};
+use crate::protocol::{InspectorCommand, ProtocolMessage, WidgetSnapshot, WireFrameCapture};
 
 /// Errors from the devtools WebSocket client.
 #[derive(Debug)]
@@ -46,6 +46,10 @@ struct ClientState {
     snapshot: Option<WidgetSnapshot>,
     /// Pending snapshot request (fulfilled when the next snapshot arrives).
     pending_snapshot: Option<oneshot::Sender<WidgetSnapshot>>,
+    /// Sender for streaming frame captures to a collector.
+    frame_capture_tx: Option<tokio::sync::mpsc::UnboundedSender<WireFrameCapture>>,
+    /// Sender for streaming tracing messages to a collector.
+    tracing_tx: Option<tokio::sync::mpsc::UnboundedSender<ProtocolMessage>>,
 }
 
 /// Async WebSocket client to a running Lumina app's devtools server.
@@ -66,6 +70,8 @@ impl DevToolsClient {
         let state = Arc::new(Mutex::new(ClientState {
             snapshot: None,
             pending_snapshot: None,
+            frame_capture_tx: None,
+            tracing_tx: None,
         }));
 
         // Channel for sending messages to the WebSocket
@@ -95,13 +101,22 @@ impl DevToolsClient {
                                 }
                                 st.snapshot = Some(root);
                             }
-                            ProtocolMessage::Event(_event) => {
-                                // Events could invalidate the cached snapshot.
-                                // For now, we re-request on demand.
+                            ProtocolMessage::FrameCapture(fc) => {
+                                let st = read_state.lock().await;
+                                if let Some(ref tx) = st.frame_capture_tx {
+                                    let _ = tx.send(fc);
+                                }
                             }
-                            ProtocolMessage::Command(_) => {
-                                // Ignore commands (we're the client, not the app)
+                            ProtocolMessage::SpanOpen { .. }
+                            | ProtocolMessage::SpanClose { .. }
+                            | ProtocolMessage::TracingEvent { .. } => {
+                                let st = read_state.lock().await;
+                                if let Some(ref tx) = st.tracing_tx {
+                                    let _ = tx.send(protocol_msg);
+                                }
                             }
+                            ProtocolMessage::Event(_) => {}
+                            ProtocolMessage::Command(_) => {}
                         }
                     }
                 }
@@ -159,9 +174,19 @@ impl DevToolsClient {
 
     /// Sends a highlight command to the app.
     pub async fn highlight(&self, id: u64) -> Result<(), ClientError> {
-        let cmd = ProtocolMessage::Command(InspectorCommand::Highlight { id });
+        self.send_command(InspectorCommand::Highlight { id }).await
+    }
+
+    /// Sends a select command to the app.
+    pub async fn select(&self, id: u64) -> Result<(), ClientError> {
+        self.send_command(InspectorCommand::Select { id }).await
+    }
+
+    /// Sends an arbitrary inspector command.
+    pub async fn send_command(&self, cmd: InspectorCommand) -> Result<(), ClientError> {
+        let msg = ProtocolMessage::Command(cmd);
         let json =
-            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
+            serde_json::to_string(&msg).map_err(|e| ClientError::SendFailed(e.to_string()))?;
         self.cmd_tx
             .send(json)
             .await
@@ -169,16 +194,86 @@ impl DevToolsClient {
         Ok(())
     }
 
-    /// Sends a select command to the app.
-    pub async fn select(&self, id: u64) -> Result<(), ClientError> {
-        let cmd = ProtocolMessage::Command(InspectorCommand::Select { id });
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
-        self.cmd_tx
-            .send(json)
-            .await
-            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
-        Ok(())
+    /// Captures `count` frames of render statistics.
+    ///
+    /// Sends `EnableFrameCapture`, collects the requested number of captures,
+    /// then sends `DisableFrameCapture`.
+    pub async fn collect_frame_captures(
+        &self,
+        count: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<WireFrameCapture>, ClientError> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        {
+            let mut state = self.state.lock().await;
+            state.frame_capture_tx = Some(tx);
+        }
+
+        self.send_command(InspectorCommand::EnableFrameCapture)
+            .await?;
+
+        let mut captures = Vec::with_capacity(count as usize);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        while captures.len() < count as usize {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(fc)) => captures.push(fc),
+                Ok(None) => break,
+                Err(_) => break, // timeout
+            }
+        }
+
+        self.send_command(InspectorCommand::DisableFrameCapture)
+            .await?;
+
+        {
+            let mut state = self.state.lock().await;
+            state.frame_capture_tx = None;
+        }
+
+        Ok(captures)
+    }
+
+    /// Captures a burst of tracing data for the given duration.
+    ///
+    /// Sends `EnableTracing`, collects messages for the specified duration,
+    /// then sends `DisableTracing`.
+    pub async fn collect_tracing_data(
+        &self,
+        duration: std::time::Duration,
+        level: &str,
+        target: Option<&str>,
+    ) -> Result<Vec<ProtocolMessage>, ClientError> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        {
+            let mut state = self.state.lock().await;
+            state.tracing_tx = Some(tx);
+        }
+
+        self.send_command(InspectorCommand::EnableTracing {
+            level: level.to_string(),
+            target: target.map(|t| t.to_string()),
+        })
+        .await?;
+
+        tokio::time::sleep(duration).await;
+
+        self.send_command(InspectorCommand::DisableTracing).await?;
+
+        // Drain any remaining messages
+        let mut messages = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            messages.push(msg);
+        }
+
+        {
+            let mut state = self.state.lock().await;
+            state.tracing_tx = None;
+        }
+
+        Ok(messages)
     }
 }
 

@@ -41,6 +41,7 @@
 //! ```
 
 pub mod protocol;
+pub mod tracing_forwarder;
 
 #[cfg(feature = "websocket")]
 pub mod websocket;
@@ -52,7 +53,10 @@ pub mod wasm_bridge;
 pub mod mcp;
 
 // Re-export protocol types at crate root for convenience
-pub use protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
+pub use protocol::{
+    InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot, WireFrameCapture,
+};
+pub use tracing_forwarder::TracingForwarder;
 
 // Re-export the primary WebSocket server API
 #[cfg(feature = "websocket")]

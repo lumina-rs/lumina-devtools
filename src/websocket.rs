@@ -33,16 +33,19 @@
 
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use log::{debug, error, info, warn};
+use tracing::{debug, error, info, info_span, warn};
 use tungstenite::Error as WsError;
 use tungstenite::{Message, WebSocket};
 
-use crate::protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
+use crate::protocol::{
+    InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot, WireFrameCapture,
+};
 use lumina::layout::ViewTree;
 use lumina::tools::InspectorEvent as LuminaEvent;
 
@@ -89,6 +92,10 @@ pub struct DevToolsServer {
     server_handle: Option<thread::JoinHandle<()>>,
     /// Shared flag to signal the background thread to stop.
     running: Arc<Mutex<bool>>,
+    /// Whether frame capture streaming is enabled.
+    frame_capture_enabled: Arc<AtomicBool>,
+    /// Whether tracing forwarding is enabled.
+    tracing_enabled: Arc<AtomicBool>,
 }
 
 impl DevToolsServer {
@@ -102,6 +109,8 @@ impl DevToolsServer {
             inbound_rx: None,
             server_handle: None,
             running: Arc::new(Mutex::new(false)),
+            frame_capture_enabled: Arc::new(AtomicBool::new(false)),
+            tracing_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -134,6 +143,7 @@ impl DevToolsServer {
         let handle = thread::Builder::new()
             .name("lumina-devtools-ws".into())
             .spawn(move || {
+                let _span = info_span!("devtools_ws_server", port = port).entered();
                 info!("DevTools server listening on ws://127.0.0.1:{}", port);
                 server_loop(listener, outbound_rx, inbound_tx, running);
                 info!("DevTools server stopped");
@@ -162,7 +172,12 @@ impl DevToolsServer {
     pub fn broadcast_snapshot(&self, view_tree: &ViewTree) {
         let Some(tx) = &self.outbound_tx else { return };
 
-        let snapshot: WidgetSnapshot = view_tree.snapshot().into();
+        let mut snapshot: WidgetSnapshot = view_tree.snapshot().into();
+        // Merge overlay trees (open menus, dropdowns, tooltips, modals)
+        // so that list_elements sees all visible content.
+        for layer in view_tree.overlays() {
+            snapshot.children.push(layer.tree.snapshot().into());
+        }
         let msg = ProtocolMessage::Snapshot { root: snapshot };
 
         match serde_json::to_string(&msg) {
@@ -209,6 +224,73 @@ impl DevToolsServer {
                 }
             }
         }
+    }
+
+    /// Broadcasts a frame capture to all connected clients.
+    ///
+    /// Only sends if frame capture streaming has been enabled (via the
+    /// `EnableFrameCapture` command). Uses latest-wins semantics — the
+    /// most recent capture replaces any pending unsent data.
+    pub fn broadcast_frame_capture(&self, capture: &lumina::FrameCapture) {
+        if !self.frame_capture_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(tx) = &self.outbound_tx else { return };
+
+        let wire: WireFrameCapture = capture.clone().into();
+        let msg = ProtocolMessage::FrameCapture(wire);
+        match serde_json::to_string(&msg) {
+            Ok(json) => {
+                let _ = tx.send(json);
+            }
+            Err(e) => {
+                warn!("Failed to serialize frame capture: {}", e);
+            }
+        }
+    }
+
+    /// Enables frame capture streaming to connected clients.
+    pub fn enable_frame_capture(&self) {
+        self.frame_capture_enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Disables frame capture streaming.
+    pub fn disable_frame_capture(&self) {
+        self.frame_capture_enabled.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns whether frame capture streaming is currently enabled.
+    pub fn frame_capture_enabled(&self) -> bool {
+        self.frame_capture_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Returns an outbound sender that a `TracingForwarder` layer can use
+    /// to push serialized tracing messages to WebSocket clients.
+    ///
+    /// Returns `None` if the server hasn't been started yet.
+    pub fn tracing_sender(&self) -> Option<Sender<String>> {
+        self.outbound_tx.clone()
+    }
+
+    /// Enables tracing data forwarding to connected clients.
+    pub fn enable_tracing(&self) {
+        self.tracing_enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Disables tracing data forwarding.
+    pub fn disable_tracing(&self) {
+        self.tracing_enabled.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns whether tracing forwarding is currently enabled.
+    pub fn tracing_enabled(&self) -> bool {
+        self.tracing_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Returns a shared reference to the tracing-enabled flag, suitable
+    /// for passing to a `TracingForwarder` layer.
+    pub fn tracing_enabled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tracing_enabled)
     }
 
     /// Stops the server and joins the background thread.

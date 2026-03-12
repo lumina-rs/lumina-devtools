@@ -60,18 +60,37 @@ impl AppLauncher {
     }
 
     /// Launches a Lumina example by name.
-    pub async fn launch(&mut self, example: &str) -> Result<(), LaunchError> {
+    ///
+    /// Optionally pass cargo `features` to enable (e.g. `"devtools-server"`)
+    /// and a `project_dir` override for targeting a different project or
+    /// git worktree.
+    pub async fn launch(
+        &mut self,
+        example: &str,
+        features: Option<&str>,
+        project_dir: Option<&str>,
+    ) -> Result<(), LaunchError> {
         if self.child.is_some() {
             return Err(LaunchError::AlreadyRunning);
         }
 
-        if !self.project_dir.exists() {
-            return Err(LaunchError::ProjectNotFound(self.project_dir.clone()));
+        let dir = project_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.project_dir.clone());
+
+        if !dir.exists() {
+            return Err(LaunchError::ProjectNotFound(dir));
+        }
+
+        let mut args = vec!["run", "--release", "--example", example];
+        if let Some(f) = features {
+            args.push("--features");
+            args.push(f);
         }
 
         let child = tokio::process::Command::new("cargo")
-            .args(["run", "--release", "--example", example])
-            .current_dir(&self.project_dir)
+            .args(&args)
+            .current_dir(&dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

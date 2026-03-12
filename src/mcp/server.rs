@@ -31,6 +31,12 @@ pub struct LaunchParams {
     pub example: String,
     /// Seconds to wait for devtools (default: 30).
     pub timeout_secs: Option<u64>,
+    /// Cargo features to enable (e.g., "devtools" or "devtools-server").
+    pub features: Option<String>,
+    /// Project directory override. Useful when targeting a different project
+    /// (lumina vs lumina-ui) or a git worktree. If omitted, uses
+    /// LUMINA_PROJECT_DIR or the default.
+    pub project_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -81,6 +87,28 @@ pub struct ScrollParams {
 pub struct WaitForIdleParams {
     /// Maximum wait time in milliseconds (default: 5000).
     pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FrameStatsParams {
+    /// Number of frames to capture (default: 60).
+    pub frame_count: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetDebugOverlayParams {
+    /// Mode: "none", "z_index", "render_layer", "material_id", "wireframe".
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TracingSnapshotParams {
+    /// Duration to capture in milliseconds (default: 1000).
+    pub duration_ms: Option<u64>,
+    /// Minimum tracing level: "trace", "debug", "info" (default: "debug").
+    pub level: Option<String>,
+    /// Target filter prefix (default: "lumina").
+    pub target: Option<String>,
 }
 
 #[derive(Clone)]
@@ -167,6 +195,126 @@ fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String 
     s
 }
 
+fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String {
+    let n = captures.len() as f64;
+    let avg_quads = captures.iter().map(|c| c.quad_count as f64).sum::<f64>() / n;
+    let avg_text = captures
+        .iter()
+        .map(|c| c.text_region_count as f64)
+        .sum::<f64>()
+        / n;
+    let avg_rt = captures
+        .iter()
+        .map(|c| c.render_target_count as f64)
+        .sum::<f64>()
+        / n;
+
+    let total_draws: Vec<u32> = captures
+        .iter()
+        .map(|c| c.phases.iter().map(|p| p.draw_calls).sum())
+        .collect();
+    let avg_draws = total_draws.iter().map(|&d| d as f64).sum::<f64>() / n;
+    let min_draws = total_draws.iter().copied().min().unwrap_or(0);
+    let max_draws = total_draws.iter().copied().max().unwrap_or(0);
+
+    let mut s = format!(
+        "Frame stats ({} frames captured):\n\
+         \n  Draw calls:        avg={:.1}  min={}  max={}\
+         \n  Quads:             avg={:.1}\
+         \n  Text regions:      avg={:.1}\
+         \n  Render targets:    avg={:.1}\n",
+        captures.len(),
+        avg_draws,
+        min_draws,
+        max_draws,
+        avg_quads,
+        avg_text,
+        avg_rt,
+    );
+
+    // Per-phase breakdown from the last capture
+    if let Some(last) = captures.last() {
+        s.push_str("\nPhases (last frame):\n");
+        for phase in &last.phases {
+            s.push_str(&format!(
+                "  {} — {} draw calls, {} instances, {}x{}\n",
+                phase.name,
+                phase.draw_calls,
+                phase.instances,
+                phase.render_target_size.0,
+                phase.render_target_size.1,
+            ));
+        }
+    }
+    s
+}
+
+fn format_tracing_snapshot(messages: &[crate::protocol::ProtocolMessage]) -> String {
+    use crate::protocol::ProtocolMessage;
+    use std::collections::HashMap;
+
+    let mut spans: HashMap<u64, (String, Option<u64>)> = HashMap::new();
+    let mut output = String::new();
+    let mut span_count = 0u32;
+    let mut event_count = 0u32;
+
+    for msg in messages {
+        match msg {
+            ProtocolMessage::SpanOpen {
+                id,
+                parent_id,
+                name,
+                target,
+                level,
+                fields,
+                ..
+            } => {
+                spans.insert(*id, (name.clone(), *parent_id));
+                span_count += 1;
+                let fields_str: Vec<String> =
+                    fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let fields_display = if fields_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {{{}}}", fields_str.join(", "))
+                };
+                output.push_str(&format!(
+                    "[{level}] SPAN {name} ({target}){fields_display}\n"
+                ));
+            }
+            ProtocolMessage::SpanClose { id, duration_us } => {
+                if let Some((name, _)) = spans.get(id) {
+                    let ms = *duration_us as f64 / 1000.0;
+                    output.push_str(&format!("  └─ {name} completed in {ms:.2}ms\n"));
+                }
+            }
+            ProtocolMessage::TracingEvent {
+                target,
+                level,
+                message,
+                fields,
+                ..
+            } => {
+                event_count += 1;
+                let fields_str: Vec<String> =
+                    fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let fields_display = if fields_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {{{}}}", fields_str.join(", "))
+                };
+                output.push_str(&format!("[{level}] {message} ({target}){fields_display}\n"));
+            }
+            _ => {}
+        }
+    }
+
+    format!(
+        "Tracing snapshot: {} spans, {} events\n\n{}",
+        span_count, event_count, output
+    )
+}
+
 #[tool_router]
 impl LuminaMcpServer {
     #[tool(description = "Connect to a running Lumina app's devtools WebSocket server")]
@@ -193,7 +341,14 @@ impl LuminaMcpServer {
             *self.ws_client.lock().await = None;
         }
 
-        if let Err(e) = launcher.launch(&params.example).await {
+        if let Err(e) = launcher
+            .launch(
+                &params.example,
+                params.features.as_deref(),
+                params.project_dir.as_deref(),
+            )
+            .await
+        {
             return format!("Failed to launch {}: {e}", params.example);
         }
 
@@ -319,6 +474,94 @@ impl LuminaMcpServer {
         }
     }
 
+    #[tool(
+        description = "Capture render frame statistics. Returns avg/min/max draw calls, quad counts, and phase durations"
+    )]
+    async fn get_frame_stats(&self, Parameters(params): Parameters<FrameStatsParams>) -> String {
+        if let Err(e) = self.ensure_connected().await {
+            return format!("Error: {e}");
+        }
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return "Not connected".to_string();
+        };
+
+        let count = params.frame_count.unwrap_or(60);
+        let timeout = Duration::from_secs(10);
+
+        match client.collect_frame_captures(count, timeout).await {
+            Ok(captures) if captures.is_empty() => {
+                "No frame captures received (is the app sending them?)".to_string()
+            }
+            Ok(captures) => format_frame_stats(&captures),
+            Err(e) => format!("Frame capture error: {e}"),
+        }
+    }
+
+    #[tool(
+        description = "Set the GPU debug overlay mode: none, z_index, render_layer, material_id, wireframe"
+    )]
+    async fn set_debug_overlay(
+        &self,
+        Parameters(params): Parameters<SetDebugOverlayParams>,
+    ) -> String {
+        if !crate::protocol::is_valid_debug_overlay(&params.mode) {
+            return format!(
+                "Invalid mode \"{}\". Valid: none, z_index, render_layer, material_id, wireframe",
+                params.mode
+            );
+        }
+
+        if let Err(e) = self.ensure_connected().await {
+            return format!("Error: {e}");
+        }
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return "Not connected".to_string();
+        };
+
+        match client
+            .send_command(crate::protocol::InspectorCommand::SetDebugOverlay {
+                mode: params.mode.clone(),
+            })
+            .await
+        {
+            Ok(()) => format!("Debug overlay set to \"{}\"", params.mode),
+            Err(e) => format!("Failed: {e}"),
+        }
+    }
+
+    #[tool(
+        description = "Capture a burst of tracing data (spans and events) for performance analysis"
+    )]
+    async fn get_tracing_snapshot(
+        &self,
+        Parameters(params): Parameters<TracingSnapshotParams>,
+    ) -> String {
+        if let Err(e) = self.ensure_connected().await {
+            return format!("Error: {e}");
+        }
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return "Not connected".to_string();
+        };
+
+        let duration = Duration::from_millis(params.duration_ms.unwrap_or(1000));
+        let level = params.level.as_deref().unwrap_or("debug");
+        let target = params.target.as_deref().unwrap_or("lumina");
+
+        match client
+            .collect_tracing_data(duration, level, Some(target))
+            .await
+        {
+            Ok(messages) if messages.is_empty() => {
+                "No tracing data received (is the app emitting tracing spans?)".to_string()
+            }
+            Ok(messages) => format_tracing_snapshot(&messages),
+            Err(e) => format!("Tracing capture error: {e}"),
+        }
+    }
+
     #[tool(description = "Wait for the UI to become idle (animations settled)")]
     async fn wait_for_idle(&self, Parameters(params): Parameters<WaitForIdleParams>) -> String {
         if let Err(e) = self.ensure_connected().await {
@@ -356,7 +599,8 @@ impl ServerHandler for LuminaMcpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
-                 click, hover, type_text, press_key, scroll, screenshot, wait_for_idle.",
+                 click, hover, type_text, press_key, scroll, screenshot, wait_for_idle, \
+                 get_frame_stats, set_debug_overlay, get_tracing_snapshot.",
         )
     }
 }

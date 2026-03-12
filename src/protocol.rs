@@ -8,6 +8,8 @@
 //! core types use the default externally-tagged representation. `From` impls
 //! handle conversion between the two.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 // Type aliases for lumina's core types
@@ -38,6 +40,25 @@ pub struct WidgetSnapshot {
     pub children: Vec<WidgetSnapshot>,
 }
 
+/// Per-frame rendering performance data from the compositor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireFrameCapture {
+    pub frame_number: u64,
+    pub phases: Vec<WireCapturePhase>,
+    pub quad_count: u32,
+    pub text_region_count: u32,
+    pub render_target_count: u32,
+}
+
+/// A single render phase within a frame capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCapturePhase {
+    pub name: String,
+    pub draw_calls: u32,
+    pub instances: u32,
+    pub render_target_size: (u32, u32),
+}
+
 /// Events emitted by the inspected app to keep tools synchronized.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event")]
@@ -55,6 +76,8 @@ pub enum InspectorEvent {
     PropertyChanged { id: u64, key: String, value: String },
     /// A node's layout bounds changed.
     LayoutChanged { id: u64, bounds: [f32; 4] },
+    /// The debug overlay mode changed.
+    DebugOverlayChanged { mode: String },
 }
 
 /// Commands sent from tools to the inspected app.
@@ -71,6 +94,21 @@ pub enum InspectorCommand {
     ClearSelection,
     /// Set a property value on a node (live editing).
     SetProperty { id: u64, key: String, value: String },
+    /// Start streaming frame capture data.
+    EnableFrameCapture,
+    /// Stop streaming frame capture data.
+    DisableFrameCapture,
+    /// Set the GPU debug overlay mode.
+    SetDebugOverlay { mode: String },
+    /// Query the current debug overlay mode.
+    QueryDebugOverlay,
+    /// Start forwarding tracing spans and events.
+    EnableTracing {
+        level: String,
+        target: Option<String>,
+    },
+    /// Stop forwarding tracing data.
+    DisableTracing,
 }
 
 /// Top-level protocol message wrapper.
@@ -86,6 +124,29 @@ pub enum ProtocolMessage {
     Snapshot { root: WidgetSnapshot },
     /// Incremental event from the app.
     Event(InspectorEvent),
+    /// Per-frame render performance data.
+    FrameCapture(WireFrameCapture),
+    /// A tracing span was opened.
+    SpanOpen {
+        id: u64,
+        parent_id: Option<u64>,
+        name: String,
+        target: String,
+        level: String,
+        fields: HashMap<String, serde_json::Value>,
+        timestamp_us: u64,
+    },
+    /// A tracing span was closed.
+    SpanClose { id: u64, duration_us: u64 },
+    /// A tracing event (log message within a span).
+    TracingEvent {
+        span_id: Option<u64>,
+        target: String,
+        level: String,
+        message: String,
+        fields: HashMap<String, serde_json::Value>,
+        timestamp_us: u64,
+    },
 }
 
 // =============================================================================
@@ -137,16 +198,26 @@ impl From<LuminaEvent> for InspectorEvent {
     }
 }
 
-impl From<InspectorCommand> for LuminaCommand {
-    fn from(c: InspectorCommand) -> Self {
-        match c {
-            InspectorCommand::RequestSnapshot => Self::RequestSnapshot,
-            InspectorCommand::Highlight { id } => Self::Highlight { id },
-            InspectorCommand::Select { id } => Self::Select { id },
-            InspectorCommand::ClearSelection => Self::ClearSelection,
-            InspectorCommand::SetProperty { id, key, value } => {
-                Self::SetProperty { id, key, value }
+impl InspectorCommand {
+    /// Converts to a lumina core command, if this is a core inspector command.
+    ///
+    /// Returns `None` for devtools-only control commands (frame capture,
+    /// debug overlay, tracing) that should be handled by the devtools layer.
+    pub fn into_lumina_command(self) -> Option<LuminaCommand> {
+        match self {
+            Self::RequestSnapshot => Some(LuminaCommand::RequestSnapshot),
+            Self::Highlight { id } => Some(LuminaCommand::Highlight { id }),
+            Self::Select { id } => Some(LuminaCommand::Select { id }),
+            Self::ClearSelection => Some(LuminaCommand::ClearSelection),
+            Self::SetProperty { id, key, value } => {
+                Some(LuminaCommand::SetProperty { id, key, value })
             }
+            Self::EnableFrameCapture
+            | Self::DisableFrameCapture
+            | Self::SetDebugOverlay { .. }
+            | Self::QueryDebugOverlay
+            | Self::EnableTracing { .. }
+            | Self::DisableTracing => None,
         }
     }
 }
@@ -161,6 +232,45 @@ impl From<LuminaCommand> for InspectorCommand {
             LuminaCommand::SetProperty { id, key, value } => Self::SetProperty { id, key, value },
         }
     }
+}
+
+// =============================================================================
+// Frame capture conversions
+// =============================================================================
+
+impl From<lumina::FrameCapture> for WireFrameCapture {
+    fn from(fc: lumina::FrameCapture) -> Self {
+        Self {
+            frame_number: fc.frame_number,
+            phases: fc.phases.into_iter().map(Into::into).collect(),
+            quad_count: fc.quad_count,
+            text_region_count: fc.text_region_count,
+            render_target_count: fc.render_target_count,
+        }
+    }
+}
+
+impl From<lumina::CapturePhase> for WireCapturePhase {
+    fn from(cp: lumina::CapturePhase) -> Self {
+        Self {
+            name: cp.name,
+            draw_calls: cp.draw_calls,
+            instances: cp.instances,
+            render_target_size: cp.render_target_size,
+        }
+    }
+}
+
+// =============================================================================
+// Debug overlay helpers
+// =============================================================================
+
+/// Returns `true` if the given string is a valid debug overlay mode.
+pub fn is_valid_debug_overlay(mode: &str) -> bool {
+    matches!(
+        mode,
+        "none" | "z_index" | "render_layer" | "material_id" | "wireframe"
+    )
 }
 
 #[cfg(test)]
@@ -252,11 +362,32 @@ mod tests {
         ];
 
         for cmd in commands {
-            let lumina: LuminaCommand = cmd.clone().into();
+            let lumina: LuminaCommand = cmd.clone().into_lumina_command().unwrap();
             let back: InspectorCommand = lumina.into();
             let json_original = serde_json::to_string(&cmd).unwrap();
             let json_back = serde_json::to_string(&back).unwrap();
             assert_eq!(json_original, json_back);
+        }
+    }
+
+    #[test]
+    fn devtools_only_commands_return_none() {
+        let commands = vec![
+            InspectorCommand::EnableFrameCapture,
+            InspectorCommand::DisableFrameCapture,
+            InspectorCommand::SetDebugOverlay {
+                mode: "wireframe".into(),
+            },
+            InspectorCommand::QueryDebugOverlay,
+            InspectorCommand::EnableTracing {
+                level: "debug".into(),
+                target: None,
+            },
+            InspectorCommand::DisableTracing,
+        ];
+
+        for cmd in commands {
+            assert!(cmd.into_lumina_command().is_none());
         }
     }
 
@@ -305,5 +436,126 @@ mod tests {
             }
             _ => panic!("expected Snapshot"),
         }
+    }
+
+    #[test]
+    fn wire_frame_capture_round_trips_json() {
+        let capture = WireFrameCapture {
+            frame_number: 42,
+            phases: vec![WireCapturePhase {
+                name: "shape_pass".into(),
+                draw_calls: 5,
+                instances: 120,
+                render_target_size: (1920, 1080),
+            }],
+            quad_count: 200,
+            text_region_count: 15,
+            render_target_count: 3,
+        };
+        let msg = ProtocolMessage::FrameCapture(capture);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"type\":\"FrameCapture\""));
+
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::FrameCapture(fc) => {
+                assert_eq!(fc.frame_number, 42);
+                assert_eq!(fc.phases.len(), 1);
+                assert_eq!(fc.phases[0].draw_calls, 5);
+            }
+            _ => panic!("expected FrameCapture"),
+        }
+    }
+
+    #[test]
+    fn frame_capture_command_wire_format() {
+        let cmd = InspectorCommand::EnableFrameCapture;
+        let msg = ProtocolMessage::Command(cmd);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"method\":\"EnableFrameCapture\""));
+
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::Command(InspectorCommand::EnableFrameCapture) => {}
+            _ => panic!("expected EnableFrameCapture command"),
+        }
+    }
+
+    #[test]
+    fn debug_overlay_command_wire_format() {
+        let cmd = InspectorCommand::SetDebugOverlay {
+            mode: "wireframe".into(),
+        };
+        let msg = ProtocolMessage::Command(cmd);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"method\":\"SetDebugOverlay\""));
+        assert!(json.contains("\"wireframe\""));
+    }
+
+    #[test]
+    fn debug_overlay_event_wire_format() {
+        let event = InspectorEvent::DebugOverlayChanged {
+            mode: "z_index".into(),
+        };
+        let msg = ProtocolMessage::Event(event);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"event\":\"DebugOverlayChanged\""));
+        assert!(json.contains("\"z_index\""));
+    }
+
+    #[test]
+    fn tracing_command_wire_format() {
+        let cmd = InspectorCommand::EnableTracing {
+            level: "debug".into(),
+            target: Some("lumina::compositor".into()),
+        };
+        let msg = ProtocolMessage::Command(cmd);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"method\":\"EnableTracing\""));
+
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::Command(InspectorCommand::EnableTracing { level, target }) => {
+                assert_eq!(level, "debug");
+                assert_eq!(target.as_deref(), Some("lumina::compositor"));
+            }
+            _ => panic!("expected EnableTracing command"),
+        }
+    }
+
+    #[test]
+    fn span_open_wire_format() {
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("quads".into(), serde_json::json!(42));
+        let msg = ProtocolMessage::SpanOpen {
+            id: 1,
+            parent_id: None,
+            name: "render_pass".into(),
+            target: "lumina::compositor".into(),
+            level: "INFO".into(),
+            fields,
+            timestamp_us: 12345,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"type\":\"SpanOpen\""));
+
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::SpanOpen { id, name, .. } => {
+                assert_eq!(id, 1);
+                assert_eq!(name, "render_pass");
+            }
+            _ => panic!("expected SpanOpen"),
+        }
+    }
+
+    #[test]
+    fn valid_debug_overlay_modes() {
+        assert!(is_valid_debug_overlay("none"));
+        assert!(is_valid_debug_overlay("z_index"));
+        assert!(is_valid_debug_overlay("render_layer"));
+        assert!(is_valid_debug_overlay("material_id"));
+        assert!(is_valid_debug_overlay("wireframe"));
+        assert!(!is_valid_debug_overlay("invalid"));
     }
 }

@@ -98,7 +98,7 @@ pub fn emit_event(event: &InspectorEvent) {
             let js_str = JsValue::from_str(&json);
             for cb in callbacks.iter() {
                 if let Err(e) = cb.call1(&JsValue::NULL, &js_str) {
-                    log::warn!("Event callback error: {:?}", e);
+                    tracing::warn!("Event callback error: {:?}", e);
                 }
             }
         });
@@ -129,10 +129,10 @@ pub fn send_command(json: &str) {
             PENDING_COMMANDS.with(|c| c.borrow_mut().push(cmd));
         }
         Ok(_) => {
-            log::warn!("send_command: expected Command, got different message type");
+            tracing::warn!("send_command: expected Command, got different message type");
         }
         Err(e) => {
-            log::warn!("send_command: invalid JSON: {}", e);
+            tracing::warn!("send_command: invalid JSON: {}", e);
         }
     }
 }
