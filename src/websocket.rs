@@ -272,6 +272,35 @@ impl DevToolsServer {
         self.outbound_tx.clone()
     }
 
+    /// Returns a bounded `SyncSender` suitable for [`TracingForwarder::new()`].
+    ///
+    /// Creates a bounded `sync_channel(capacity)` and spawns a lightweight
+    /// bridge thread that drains it into the main outbound channel. This
+    /// preserves ring-buffer back-pressure: when the bounded channel is full,
+    /// `TracingForwarder` drops the oldest entry via `try_send`, so the
+    /// render loop is never blocked.
+    ///
+    /// Returns `None` if the server hasn't been started yet.
+    ///
+    /// [`TracingForwarder::new()`]: crate::TracingForwarder::new
+    pub fn tracing_sync_sender(&self, capacity: usize) -> Option<mpsc::SyncSender<String>> {
+        let outbound = self.outbound_tx.clone()?;
+        let (sync_tx, sync_rx) = mpsc::sync_channel::<String>(capacity);
+
+        thread::Builder::new()
+            .name("lumina-devtools-trace-bridge".into())
+            .spawn(move || {
+                while let Ok(msg) = sync_rx.recv() {
+                    if outbound.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn trace bridge thread");
+
+        Some(sync_tx)
+    }
+
     /// Enables tracing data forwarding to connected clients.
     pub fn enable_tracing(&self) {
         self.tracing_enabled.store(true, Ordering::Relaxed);
