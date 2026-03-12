@@ -49,7 +49,8 @@ anyhow = { version = "1", optional = true }
 
 [features]
 default = ["websocket"]
-websocket = []
+websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter"]
+debug-overlay = ["lumina/debug-overlay"]
 wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]
 mcp = [
     "dep:rmcp",

@@ -21,14 +21,12 @@
 //! ```ignore
 //! use lumina_devtools::DevToolsServer;
 //!
+//! // One-call setup: starts server + installs tracing subscriber
 //! let mut devtools = DevToolsServer::new(9229);
-//! devtools.start().expect("failed to start devtools server");
+//! devtools.start_with_tracing().expect("failed to start devtools server");
 //!
-//! // In your render loop:
-//! devtools.broadcast_snapshot(&view_tree);
-//! devtools.process_commands(|cmd| {
-//!     // handle commands from external tools
-//! });
+//! // In your render loop (one call per frame):
+//! devtools.tick(&view_tree, Some(&mut renderer));
 //! ```
 
 use std::io::ErrorKind;
@@ -152,6 +150,122 @@ impl DevToolsServer {
 
         self.server_handle = Some(handle);
         Ok(())
+    }
+
+    /// Starts the server and installs a tracing subscriber with the
+    /// [`TracingForwarder`] layer.
+    ///
+    /// This is the recommended one-call setup. It:
+    /// 1. Starts the WebSocket server
+    /// 2. Creates a `TracingForwarder` layer connected to the server
+    /// 3. Installs a global `tracing` subscriber with the forwarder and
+    ///    a `fmt` layer filtered by `RUST_LOG` (default: `info`)
+    ///
+    /// Because this installs a global subscriber, do NOT call
+    /// `tracing_subscriber::fmt::init()` or `env_logger::init()` separately.
+    ///
+    /// [`TracingForwarder`]: crate::TracingForwarder
+    pub fn start_with_tracing(&mut self) -> Result<(), DevToolsError> {
+        self.start()?;
+
+        let trace_tx = self
+            .tracing_sync_sender(4096)
+            .expect("server just started");
+        let enabled_flag = self.tracing_enabled_flag();
+        let forwarder = crate::TracingForwarder::new(trace_tx, enabled_flag);
+
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+        tracing_subscriber::registry()
+            .with(forwarder)
+            .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+            .init();
+
+        info!("DevTools server started on ws://127.0.0.1:{}", self.port);
+        Ok(())
+    }
+
+    /// Per-frame update: broadcasts the widget tree and handles all commands.
+    ///
+    /// Call this once per frame after rendering. It:
+    /// 1. Broadcasts a snapshot of `view_tree` (including overlays) to clients
+    /// 2. Drains inbound commands and handles internal ones (frame capture,
+    ///    tracing toggles, debug overlay)
+    ///
+    /// The `renderer` is needed to apply debug overlay mode changes. Pass
+    /// `None` if you don't have a renderer reference available.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // In RedrawRequested, after rendering:
+    /// devtools.tick(&view_tree, Some(&mut renderer));
+    /// ```
+    pub fn tick(
+        &self,
+        view_tree: &ViewTree,
+        renderer: Option<&mut lumina::Renderer>,
+    ) {
+        self.broadcast_snapshot(view_tree);
+        self.handle_commands(renderer);
+    }
+
+    /// Drains and handles all pending commands internally.
+    ///
+    /// Frame capture, tracing, and debug overlay commands are handled
+    /// automatically. Core inspector commands (Highlight, Select, etc.)
+    /// are silently ignored — use [`process_commands`](Self::process_commands)
+    /// if you need to handle those.
+    fn handle_commands(&self, mut renderer: Option<&mut lumina::Renderer>) {
+        let Some(rx) = &self.inbound_rx else { return };
+
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => self.handle_command(cmd, &mut renderer),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    warn!("DevTools command channel disconnected");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_command(
+        &self,
+        cmd: InspectorCommand,
+        renderer: &mut Option<&mut lumina::Renderer>,
+    ) {
+        match cmd {
+            InspectorCommand::EnableFrameCapture => self.enable_frame_capture(),
+            InspectorCommand::DisableFrameCapture => self.disable_frame_capture(),
+            InspectorCommand::EnableTracing { .. } => self.enable_tracing(),
+            InspectorCommand::DisableTracing => self.disable_tracing(),
+            InspectorCommand::SetDebugOverlay { ref mode } => {
+                #[cfg(feature = "debug-overlay")]
+                if let Some(r) = renderer {
+                    use lumina::DebugOverlayMode;
+                    let overlay = match mode.as_str() {
+                        "z_index" => DebugOverlayMode::ZIndexHeatmap,
+                        "render_layer" => DebugOverlayMode::RenderLayerView,
+                        "material_id" => DebugOverlayMode::MaterialIdView,
+                        "wireframe" => DebugOverlayMode::Wireframe,
+                        _ => DebugOverlayMode::None,
+                    };
+                    r.compositor_mut().set_debug_overlay(overlay);
+                }
+                #[cfg(not(feature = "debug-overlay"))]
+                {
+                    let _ = (mode, renderer);
+                    warn!("SetDebugOverlay requires the debug-overlay feature");
+                }
+            }
+            _ => {} // RequestSnapshot, Highlight, Select, etc.
+        }
     }
 
     /// Returns the port this server is configured to listen on.

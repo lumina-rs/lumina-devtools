@@ -25,19 +25,12 @@
 //! ```ignore
 //! use lumina_devtools::DevToolsServer;
 //!
-//! // In your Lumina app setup:
+//! // In your Lumina app setup (one call — starts server + tracing):
 //! let mut devtools = DevToolsServer::new(9229);
-//! devtools.start().expect("failed to start devtools server");
+//! devtools.start_with_tracing().expect("failed to start devtools server");
 //!
-//! // In your render loop:
-//! devtools.broadcast_snapshot(&view_tree);
-//! devtools.process_commands(|cmd| {
-//!     match cmd {
-//!         InspectorCommand::Highlight { id } => { /* highlight node */ }
-//!         InspectorCommand::Select { id } => { /* select node */ }
-//!         _ => {}
-//!     }
-//! });
+//! // In your render loop (one call per frame):
+//! devtools.tick(&view_tree, Some(&mut renderer));
 //! ```
 
 pub mod protocol;
