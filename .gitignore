@@ -1,2 +1,19 @@
+# Build artifacts
 /target
+
+# Library crate — consumers use their own lock file
 Cargo.lock
+
+# macOS
+.DS_Store
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment
+.env
+.env.local
