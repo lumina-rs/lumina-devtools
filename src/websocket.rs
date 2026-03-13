@@ -264,6 +264,24 @@ impl DevToolsServer {
                     warn!("SetDebugOverlay requires the debug-overlay feature");
                 }
             }
+            InspectorCommand::RequestWindowInfo => {
+                if let Some(r) = renderer {
+                    if let Some(info) = r.window_content_origin() {
+                        let msg = ProtocolMessage::WindowInfo {
+                            content_x: info.0,
+                            content_y: info.1,
+                            content_width: info.2,
+                            content_height: info.3,
+                            scale_factor: info.4,
+                        };
+                        if let (Some(tx), Ok(json)) =
+                            (&self.outbound_tx, serde_json::to_string(&msg))
+                        {
+                            let _ = tx.send(json);
+                        }
+                    }
+                }
+            }
             _ => {} // RequestSnapshot, Highlight, Select, etc.
         }
     }

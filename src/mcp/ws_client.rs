@@ -41,11 +41,23 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Shared state for the WebSocket connection.
+/// Window content origin and size from the app.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowInfo {
+    pub content_x: i32,
+    pub content_y: i32,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub scale_factor: f64,
+}
+
 struct ClientState {
     /// The most recent widget tree snapshot.
     snapshot: Option<WidgetSnapshot>,
     /// Pending snapshot request (fulfilled when the next snapshot arrives).
     pending_snapshot: Option<oneshot::Sender<WidgetSnapshot>>,
+    /// Pending window info request.
+    pending_window_info: Option<oneshot::Sender<WindowInfo>>,
     /// Sender for streaming frame captures to a collector.
     frame_capture_tx: Option<tokio::sync::mpsc::UnboundedSender<WireFrameCapture>>,
     /// Sender for streaming tracing messages to a collector.
@@ -70,6 +82,7 @@ impl DevToolsClient {
         let state = Arc::new(Mutex::new(ClientState {
             snapshot: None,
             pending_snapshot: None,
+            pending_window_info: None,
             frame_capture_tx: None,
             tracing_tx: None,
         }));
@@ -115,6 +128,24 @@ impl DevToolsClient {
                                     let _ = tx.send(protocol_msg);
                                 }
                             }
+                            ProtocolMessage::WindowInfo {
+                                content_x,
+                                content_y,
+                                content_width,
+                                content_height,
+                                scale_factor,
+                            } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_window_info.take() {
+                                    let _ = tx.send(WindowInfo {
+                                        content_x,
+                                        content_y,
+                                        content_width,
+                                        content_height,
+                                        scale_factor,
+                                    });
+                                }
+                            }
                             ProtocolMessage::Event(_) => {}
                             ProtocolMessage::Command(_) => {}
                         }
@@ -158,6 +189,30 @@ impl DevToolsClient {
                 let state = self.state.lock().await;
                 state.snapshot.clone().ok_or(ClientError::NoSnapshot)
             }
+        }
+    }
+
+    /// Requests the window's content origin and size from the running app.
+    pub async fn get_window_info(&self) -> Result<WindowInfo, ClientError> {
+        let (tx, rx) = oneshot::channel();
+
+        {
+            let mut state = self.state.lock().await;
+            state.pending_window_info = Some(tx);
+        }
+
+        let cmd = ProtocolMessage::Command(InspectorCommand::RequestWindowInfo);
+        let json =
+            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
+        self.cmd_tx
+            .send(json)
+            .await
+            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
+
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => Err(ClientError::ReceiveFailed("window info request timed out".into())),
         }
     }
 
@@ -353,6 +408,7 @@ mod tests {
                     padding: [4.0, 8.0, 4.0, 8.0],
                     margin: [0.0; 4],
                     children: vec![],
+                    ..Default::default()
                 },
                 WidgetSnapshot {
                     id: 3,
@@ -362,8 +418,10 @@ mod tests {
                     padding: [4.0, 8.0, 4.0, 8.0],
                     margin: [0.0; 4],
                     children: vec![],
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         }
     }
 

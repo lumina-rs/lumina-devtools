@@ -117,6 +117,8 @@ pub struct LuminaMcpServer {
     input: Arc<InputDriver>,
     launcher: Arc<Mutex<AppLauncher>>,
     ws_url: Arc<Mutex<String>>,
+    /// Cached window content origin (screen coords). Cleared on each launch.
+    window_origin: Arc<Mutex<Option<(i32, i32)>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -130,6 +132,7 @@ impl LuminaMcpServer {
             input: Arc::new(input),
             launcher: Arc::new(Mutex::new(AppLauncher::new())),
             ws_url: Arc::new(Mutex::new(DEFAULT_WS_URL.to_string())),
+            window_origin: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
         })
     }
@@ -146,6 +149,11 @@ impl LuminaMcpServer {
         Ok(())
     }
 
+    /// Resolves element/label/raw coordinates to absolute screen coordinates.
+    ///
+    /// Widget bounds from the snapshot are content-relative (0,0 = top-left of
+    /// the Lumina content area). We add the window's content origin on screen
+    /// so click/hover land in the right place.
     async fn resolve_coords(
         &self,
         element_id: Option<u64>,
@@ -153,6 +161,10 @@ impl LuminaMcpServer {
         x: Option<f32>,
         y: Option<f32>,
     ) -> Result<(i32, i32), String> {
+        // Get the content origin first (needs ws_client lock internally),
+        // so we don't deadlock when we later lock ws_client for the snapshot.
+        let (ox, oy) = self.content_origin().await;
+
         if let Some(id) = element_id {
             self.ensure_connected().await?;
             let client = self.ws_client.lock().await;
@@ -161,7 +173,7 @@ impl LuminaMcpServer {
             let el = ws_client::find_element(&snapshot, id)
                 .ok_or_else(|| format!("Element {id} not found"))?;
             let (cx, cy) = ws_client::element_center(&el.bounds);
-            return Ok((cx as i32, cy as i32));
+            return Ok((cx as i32 + ox, cy as i32 + oy));
         }
 
         if let Some(lbl) = label {
@@ -172,13 +184,49 @@ impl LuminaMcpServer {
             let el = ws_client::find_element_by_label(&snapshot, lbl)
                 .ok_or_else(|| format!("No element matching \"{lbl}\""))?;
             let (cx, cy) = ws_client::element_center(&el.bounds);
-            return Ok((cx as i32, cy as i32));
+            return Ok((cx as i32 + ox, cy as i32 + oy));
         }
 
         match (x, y) {
-            (Some(x), Some(y)) => Ok((x as i32, y as i32)),
+            (Some(x), Some(y)) => Ok((x as i32 + ox, y as i32 + oy)),
             _ => Err("Provide element_id, label, or x/y coordinates".into()),
         }
+    }
+
+    /// Returns the screen coordinates of the app window's content origin
+    /// (top-left of the content area, below the title bar).
+    ///
+    /// Queries the running app via the devtools protocol. The app uses
+    /// `winit::Window::inner_position()` which returns exact screen
+    /// coordinates — no title bar guessing, fully cross-platform.
+    async fn content_origin(&self) -> (i32, i32) {
+        let cached = self.window_origin.lock().await;
+        if let Some(origin) = *cached {
+            return origin;
+        }
+        drop(cached);
+
+        let client = self.ws_client.lock().await;
+        let origin = if let Some(client) = client.as_ref() {
+            match client.get_window_info().await {
+                Ok(info) => {
+                    // inner_position() returns physical pixels; enigo and
+                    // Lumina layout use logical points. Convert by dividing
+                    // by the scale factor.
+                    let scale = info.scale_factor;
+                    (
+                        (info.content_x as f64 / scale).round() as i32,
+                        (info.content_y as f64 / scale).round() as i32,
+                    )
+                }
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+
+        *self.window_origin.lock().await = Some(origin);
+        origin
     }
 }
 
@@ -340,6 +388,8 @@ impl LuminaMcpServer {
             let _ = launcher.kill().await;
             *self.ws_client.lock().await = None;
         }
+        // Clear cached window position for the new app
+        *self.window_origin.lock().await = None;
 
         if let Err(e) = launcher
             .launch(

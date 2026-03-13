@@ -21,7 +21,7 @@ use lumina::tools::WidgetSnapshot as LuminaSnapshot;
 ///
 /// Mirrors the data available from `lumina::Inspector::inspect()` and
 /// `ViewTree` query APIs, structured as a tree for transmission.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WidgetSnapshot {
     /// Unique identifier for this widget (from ViewId).
     pub id: u64,
@@ -136,6 +136,8 @@ pub enum InspectorCommand {
     },
     /// Stop forwarding tracing data.
     DisableTracing,
+    /// Request the window's position and content area size.
+    RequestWindowInfo,
 }
 
 /// Top-level protocol message wrapper.
@@ -165,6 +167,19 @@ pub enum ProtocolMessage {
     },
     /// A tracing span was closed.
     SpanClose { id: u64, duration_us: u64 },
+    /// Window position and content area information.
+    WindowInfo {
+        /// Screen X of the content area's top-left corner.
+        content_x: i32,
+        /// Screen Y of the content area's top-left corner.
+        content_y: i32,
+        /// Content area width in physical pixels.
+        content_width: u32,
+        /// Content area height in physical pixels.
+        content_height: u32,
+        /// Display scale factor.
+        scale_factor: f64,
+    },
     /// A tracing event (log message within a span).
     TracingEvent {
         span_id: Option<u64>,
@@ -260,7 +275,8 @@ impl InspectorCommand {
             | Self::SetDebugOverlay { .. }
             | Self::QueryDebugOverlay
             | Self::EnableTracing { .. }
-            | Self::DisableTracing => None,
+            | Self::DisableTracing
+            | Self::RequestWindowInfo => None,
         }
     }
 }
@@ -273,6 +289,7 @@ impl From<LuminaCommand> for InspectorCommand {
             LuminaCommand::Select { id } => Self::Select { id },
             LuminaCommand::ClearSelection => Self::ClearSelection,
             LuminaCommand::SetProperty { id, key, value } => Self::SetProperty { id, key, value },
+            LuminaCommand::RequestWindowInfo => Self::RequestWindowInfo,
         }
     }
 }

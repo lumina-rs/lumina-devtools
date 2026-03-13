@@ -3,7 +3,8 @@
 //! Captures a screenshot to a temporary file and returns the PNG bytes.
 //! Uses native tools: `screencapture` on macOS, `grim`/`import` on Linux.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Errors from screenshot capture.
 #[derive(Debug)]
@@ -30,30 +31,36 @@ impl std::fmt::Display for ScreenshotError {
 
 impl std::error::Error for ScreenshotError {}
 
+/// Generate a unique temp path without creating the file.
+/// Lets `screencapture` create the file itself — avoids the NamedTempFile
+/// drop-deletes-file footgun entirely.
+fn unique_temp_path(suffix: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("lumina_mcp_{pid}_{n}{suffix}"))
+}
+
 /// Captures a full-screen screenshot, returning the PNG bytes.
 pub async fn capture_screenshot() -> Result<Vec<u8>, ScreenshotError> {
-    let tmp = tempfile::Builder::new()
-        .suffix(".png")
-        .tempfile()
-        .map_err(ScreenshotError::IoError)?;
-    let path = tmp.path().to_path_buf();
+    let path = unique_temp_path(".png");
 
     capture_to_file(&path).await?;
 
-    std::fs::read(&path).map_err(ScreenshotError::IoError)
+    let bytes = std::fs::read(&path).map_err(ScreenshotError::IoError)?;
+    let _ = std::fs::remove_file(&path);
+    Ok(bytes)
 }
 
 /// Captures a screenshot of a specific window region.
 pub async fn capture_region(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, ScreenshotError> {
-    let tmp = tempfile::Builder::new()
-        .suffix(".png")
-        .tempfile()
-        .map_err(ScreenshotError::IoError)?;
-    let path = tmp.path().to_path_buf();
+    let path = unique_temp_path(".png");
 
     capture_region_to_file(&path, x, y, w, h).await?;
 
-    std::fs::read(&path).map_err(ScreenshotError::IoError)
+    let bytes = std::fs::read(&path).map_err(ScreenshotError::IoError)?;
+    let _ = std::fs::remove_file(&path);
+    Ok(bytes)
 }
 
 async fn capture_to_file(path: &Path) -> Result<(), ScreenshotError> {
@@ -163,4 +170,64 @@ async fn capture_region_to_file(
 
     #[allow(unreachable_code)]
     Err(ScreenshotError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_temp_path_does_not_create_file() {
+        let path = unique_temp_path(".png");
+        assert!(!path.exists(), "path should not exist yet — screencapture creates it");
+    }
+
+    #[test]
+    fn unique_temp_paths_are_unique() {
+        let a = unique_temp_path(".png");
+        let b = unique_temp_path(".png");
+        assert_ne!(a, b);
+    }
+
+    // Integration tests below require macOS screen recording permission.
+    // Run manually: cargo test --features mcp screenshot -- --ignored
+
+    const PNG_HEADER: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    #[tokio::test]
+    #[ignore = "requires macOS screen recording permission"]
+    async fn capture_screenshot_returns_valid_png() {
+        let bytes = capture_screenshot().await.expect("capture_screenshot failed");
+        assert!(bytes.len() > PNG_HEADER.len(), "screenshot too small ({} bytes)", bytes.len());
+        assert_eq!(&bytes[..8], &PNG_HEADER, "screenshot does not have PNG header");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires macOS screen recording permission"]
+    async fn capture_region_returns_valid_png() {
+        let bytes = capture_region(0, 0, 100, 100)
+            .await
+            .expect("capture_region failed");
+        assert!(bytes.len() > PNG_HEADER.len(), "screenshot too small ({} bytes)", bytes.len());
+        assert_eq!(&bytes[..8], &PNG_HEADER, "screenshot does not have PNG header");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires macOS screen recording permission"]
+    async fn capture_screenshot_cleans_up_temp_file() {
+        let tmp_dir = std::env::temp_dir();
+        let count_pngs = || {
+            std::fs::read_dir(&tmp_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "png"))
+                .count()
+        };
+
+        let before = count_pngs();
+        let _ = capture_screenshot().await.expect("capture_screenshot failed");
+        let after = count_pngs();
+
+        assert!(after <= before, "temp file not cleaned up: before={before}, after={after}");
+    }
 }

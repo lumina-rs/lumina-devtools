@@ -82,11 +82,17 @@ impl AppLauncher {
             return Err(LaunchError::ProjectNotFound(dir));
         }
 
+        // Always include "devtools" so the launched app starts its WebSocket
+        // server. Callers shouldn't need to know about this implementation detail.
+        let merged_features = match features {
+            Some(f) if f.contains("devtools") => f.to_string(),
+            Some(f) => format!("devtools,{f}"),
+            None => "devtools".to_string(),
+        };
+
         let mut args = vec!["run", "--release", "--example", example];
-        if let Some(f) = features {
-            args.push("--features");
-            args.push(f);
-        }
+        args.push("--features");
+        args.push(&merged_features);
 
         let child = tokio::process::Command::new("cargo")
             .args(&args)
