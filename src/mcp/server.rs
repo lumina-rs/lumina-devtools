@@ -233,14 +233,80 @@ impl LuminaMcpServer {
 fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String {
     let prefix = "  ".repeat(indent);
     let b = &node.bounds;
+    let type_badge = abbreviate_type(&node.type_name);
+
+    // Smart display label: prefer a11y label, then role hint, then dimensions
+    let display_label = if let Some(lbl) = &node.label {
+        lbl.clone()
+    } else if node.role.is_some() && node.type_name != "View" {
+        format_dims(b[2], b[3])
+    } else {
+        format_dims(b[2], b[3])
+    };
+
     let mut s = format!(
-        "{prefix}[{}] {} \"{}\" @ ({:.0}, {:.0}, {:.0}x{:.0})\n",
-        node.id, node.type_name, node.display_label, b[0], b[1], b[2], b[3],
+        "{prefix}[{}] {} \"{}\" @ ({:.0}, {:.0}, {:.0}x{:.0})",
+        node.id, type_badge, display_label, b[0], b[1], b[2], b[3],
     );
+
+    // Text content hint — quoted, truncated to 24 chars
+    if let Some(text) = &node.text {
+        if text.len() > 24 {
+            s.push_str(&format!(" \"{}…\"", &text[..24]));
+        } else {
+            s.push_str(&format!(" \"{text}\""));
+        }
+    }
+
+    // Value (sliders, text fields)
+    if let Some(value) = &node.value {
+        s.push_str(&format!(" value={value}"));
+    }
+
+    // State flags
+    if node.disabled == Some(true) {
+        s.push_str(" [disabled]");
+    }
+    if node.selected == Some(true) {
+        s.push_str(" [selected]");
+    }
+    if node.checked == Some(true) {
+        s.push_str(" [checked]");
+    }
+    if node.expanded == Some(true) {
+        s.push_str(" [expanded]");
+    }
+
+    s.push('\n');
     for child in &node.children {
         s.push_str(&format_tree(child, indent + 1));
     }
     s
+}
+
+/// Shortens type names for compact display, matching lumina-ui's inspector badges.
+fn abbreviate_type(type_name: &str) -> &str {
+    match type_name {
+        "Container" => "Box",
+        "TextField" => "Input",
+        "Navigation" => "Nav",
+        "ProgressBar" => "Progress",
+        "RadioButton" => "Radio",
+        "StaticText" => "Text",
+        other => other,
+    }
+}
+
+fn format_dims(w: f32, h: f32) -> String {
+    format!("{}x{}", fmt_int(w), fmt_int(h))
+}
+
+fn fmt_int(v: f32) -> String {
+    if (v - v.round()).abs() < 0.1 {
+        format!("{}", v as i32)
+    } else {
+        format!("{:.1}", v)
+    }
 }
 
 fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String {
@@ -418,7 +484,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Get the widget tree showing all elements with IDs, types, labels, and bounds"
+        description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded), and bounds"
     )]
     async fn list_elements(&self) -> String {
         if let Err(e) = self.ensure_connected().await {
