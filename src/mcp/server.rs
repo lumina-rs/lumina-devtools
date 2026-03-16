@@ -84,6 +84,20 @@ pub struct ScrollParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScreenshotParams {
+    /// Maximum image width in pixels. The image is downscaled (preserving
+    /// aspect ratio) if wider than this. Set to 0 to disable downscaling.
+    /// Default: 800.
+    pub max_width: Option<u32>,
+    /// JPEG quality (1–100). Default: 75.
+    pub quality: Option<u8>,
+    /// Output format: "jpeg" (default) or "png".
+    pub format: Option<String>,
+    /// Capture the full screen instead of just the app window. Default: false.
+    pub full_screen: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitForIdleParams {
     /// Maximum wait time in milliseconds (default: 5000).
     pub timeout_ms: Option<u64>,
@@ -574,15 +588,64 @@ impl LuminaMcpServer {
         }
     }
 
-    #[tool(description = "Capture a screenshot and return it as an image")]
-    async fn screenshot(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        match screenshot::capture_screenshot().await {
-            Ok(png_bytes) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                Ok(CallToolResult::success(vec![Content::image(
-                    b64,
-                    "image/png",
-                )]))
+    #[tool(
+        description = "Capture a screenshot and return it as an image. By default captures just the app window, downscaled to 800px wide, as JPEG quality 75. Use full_screen=true to capture the entire display. Set max_width=0 to disable downscaling. Set format=\"png\" for lossless output."
+    )]
+    async fn screenshot(
+        &self,
+        Parameters(params): Parameters<ScreenshotParams>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let full_screen = params.full_screen.unwrap_or(false);
+
+        // Resolve the window region (if connected) before capturing.
+        let region = if full_screen {
+            None
+        } else {
+            let guard = self.ws_client.lock().await;
+            let info = match guard.as_ref() {
+                Some(c) => c.get_window_info().await.ok(),
+                None => None,
+            };
+            drop(guard);
+            info.map(|info| {
+                let scale = info.scale_factor;
+                (
+                    (info.content_x as f64 / scale).round() as i32,
+                    (info.content_y as f64 / scale).round() as i32,
+                    (info.content_width as f64 / scale).round() as i32,
+                    (info.content_height as f64 / scale).round() as i32,
+                )
+            })
+        };
+
+        let png_bytes = match region {
+            Some((x, y, w, h)) => screenshot::capture_region(x, y, w, h).await,
+            None => screenshot::capture_screenshot().await,
+        };
+
+        match png_bytes {
+            Ok(raw_png) => {
+                let max_width = match params.max_width {
+                    Some(0) => None,
+                    Some(w) => Some(w),
+                    None => Some(800),
+                };
+                let (quality, mime_override) = match params.format.as_deref() {
+                    Some("png") => (None, None),
+                    _ => (Some(params.quality.unwrap_or(75)), None),
+                };
+
+                match screenshot::process_image(raw_png, max_width, quality) {
+                    Ok(processed) => {
+                        let mime = mime_override.unwrap_or(processed.mime_type);
+                        let b64 =
+                            base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
+                        Ok(CallToolResult::success(vec![Content::image(b64, mime)]))
+                    }
+                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Image processing failed: {e}"
+                    ))])),
+                }
             }
             Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
                 "Screenshot failed: {e}"

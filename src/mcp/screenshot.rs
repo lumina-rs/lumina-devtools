@@ -1,8 +1,12 @@
 //! Platform-specific screenshot capture.
 //!
-//! Captures a screenshot to a temporary file and returns the PNG bytes.
+//! Captures a screenshot to a temporary file and returns image bytes.
 //! Uses native tools: `screencapture` on macOS, `grim`/`import` on Linux.
+//!
+//! The [`process_image`] function handles optional downscaling and JPEG
+//! conversion to keep image payloads small for LLM context windows.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -170,6 +174,69 @@ async fn capture_region_to_file(
 
     #[allow(unreachable_code)]
     Err(ScreenshotError::UnsupportedPlatform)
+}
+
+/// Processed screenshot output with format metadata.
+pub struct ProcessedImage {
+    /// Encoded image bytes (PNG or JPEG).
+    pub bytes: Vec<u8>,
+    /// MIME type: `"image/png"` or `"image/jpeg"`.
+    pub mime_type: &'static str,
+}
+
+/// Optionally downscale and convert a raw PNG screenshot.
+///
+/// - `max_width`: if set, the image is downscaled (preserving aspect ratio)
+///   so its width does not exceed this value. No upscaling is performed.
+/// - `quality`: JPEG quality 1–100. If set, the image is encoded as JPEG
+///   instead of PNG. If `None`, the original PNG bytes are returned (possibly
+///   after downscaling).
+pub fn process_image(
+    png_bytes: Vec<u8>,
+    max_width: Option<u32>,
+    quality: Option<u8>,
+) -> Result<ProcessedImage, ScreenshotError> {
+    let needs_resize = max_width.is_some_and(|_| true);
+    let needs_jpeg = quality.is_some();
+
+    if !needs_resize && !needs_jpeg {
+        return Ok(ProcessedImage {
+            bytes: png_bytes,
+            mime_type: "image/png",
+        });
+    }
+
+    let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+        .map_err(|e| ScreenshotError::CommandFailed(format!("failed to decode PNG: {e}")))?;
+
+    let img = if let Some(max_w) = max_width {
+        if img.width() > max_w {
+            img.resize(max_w, u32::MAX, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        }
+    } else {
+        img
+    };
+
+    if let Some(q) = quality {
+        let mut buf = Cursor::new(Vec::new());
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, q);
+        img.write_with_encoder(encoder)
+            .map_err(|e| ScreenshotError::CommandFailed(format!("JPEG encode failed: {e}")))?;
+        Ok(ProcessedImage {
+            bytes: buf.into_inner(),
+            mime_type: "image/jpeg",
+        })
+    } else {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| ScreenshotError::CommandFailed(format!("PNG encode failed: {e}")))?;
+        Ok(ProcessedImage {
+            bytes: buf.into_inner(),
+            mime_type: "image/png",
+        })
+    }
 }
 
 #[cfg(test)]
