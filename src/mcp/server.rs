@@ -130,6 +130,71 @@ pub struct TracingSnapshotParams {
     pub target: Option<String>,
 }
 
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BatchAction {
+    /// Click on an element by ID, label, or coordinates.
+    Click {
+        element_id: Option<u64>,
+        label: Option<String>,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+    /// Hover over an element by ID, label, or coordinates.
+    Hover {
+        element_id: Option<u64>,
+        label: Option<String>,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+    /// Type a text string.
+    TypeText { text: String },
+    /// Press a key.
+    PressKey { key: String },
+    /// Scroll the mouse wheel.
+    Scroll { dx: Option<i32>, dy: Option<i32> },
+    /// Take a screenshot (window only, no full_screen option).
+    Screenshot {
+        max_width: Option<u32>,
+        quality: Option<u8>,
+        format: Option<String>,
+    },
+    /// Wait for UI to settle.
+    WaitForIdle { timeout_ms: Option<u64> },
+    /// Get the element tree.
+    ListElements {},
+    /// Pause execution (capped at 5000ms).
+    Sleep { ms: u64 },
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchParams {
+    /// Sequence of actions to execute in order.
+    pub actions: Vec<BatchAction>,
+    /// If true, continue executing remaining actions after an error (default: false).
+    pub continue_on_error: Option<bool>,
+}
+
+enum BatchStepResult {
+    Text(String),
+    Image { base64: String, mime: &'static str },
+    Error(String),
+}
+
+fn batch_action_name(action: &BatchAction) -> &'static str {
+    match action {
+        BatchAction::Click { .. } => "click",
+        BatchAction::Hover { .. } => "hover",
+        BatchAction::TypeText { .. } => "type_text",
+        BatchAction::PressKey { .. } => "press_key",
+        BatchAction::Scroll { .. } => "scroll",
+        BatchAction::Screenshot { .. } => "screenshot",
+        BatchAction::WaitForIdle { .. } => "wait_for_idle",
+        BatchAction::ListElements {} => "list_elements",
+        BatchAction::Sleep { .. } => "sleep",
+    }
+}
+
 #[derive(Clone)]
 pub struct LuminaMcpServer {
     ws_client: Arc<Mutex<Option<DevToolsClient>>>,
@@ -246,6 +311,184 @@ impl LuminaMcpServer {
 
         *self.window_origin.lock().await = Some(origin);
         origin
+    }
+
+    async fn execute_batch_step(&self, action: &BatchAction) -> BatchStepResult {
+        match action {
+            BatchAction::Click {
+                element_id,
+                label,
+                x,
+                y,
+            } => match self
+                .resolve_coords(*element_id, label.as_deref(), *x, *y)
+                .await
+            {
+                Ok((sx, sy)) => match self.input.click(sx, sy) {
+                    Ok(()) => BatchStepResult::Text(format!("clicked at ({sx}, {sy})")),
+                    Err(e) => BatchStepResult::Error(format!("click failed: {e}")),
+                },
+                Err(e) => BatchStepResult::Error(e),
+            },
+
+            BatchAction::Hover {
+                element_id,
+                label,
+                x,
+                y,
+            } => match self
+                .resolve_coords(*element_id, label.as_deref(), *x, *y)
+                .await
+            {
+                Ok((sx, sy)) => {
+                    if let Err(e) = self.input.move_to(sx, sy) {
+                        return BatchStepResult::Error(format!("move failed: {e}"));
+                    }
+                    if let Some(id) = element_id {
+                        let client = self.ws_client.lock().await;
+                        if let Some(c) = client.as_ref() {
+                            let _ = c.highlight(*id).await;
+                        }
+                    }
+                    BatchStepResult::Text(format!("moved to ({sx}, {sy})"))
+                }
+                Err(e) => BatchStepResult::Error(e),
+            },
+
+            BatchAction::TypeText { text } => match self.input.type_text(text) {
+                Ok(()) => BatchStepResult::Text(format!("typed \"{text}\"")),
+                Err(e) => BatchStepResult::Error(format!("type failed: {e}")),
+            },
+
+            BatchAction::PressKey { key } => match self.input.press_key(key) {
+                Ok(()) => BatchStepResult::Text(format!("pressed {key}")),
+                Err(e) => BatchStepResult::Error(format!("key press failed: {e}")),
+            },
+
+            BatchAction::Scroll { dx, dy } => {
+                let dx = (*dx).unwrap_or(0);
+                let dy = (*dy).unwrap_or(0);
+                match self.input.scroll(dx, dy) {
+                    Ok(()) => BatchStepResult::Text(format!("scrolled dx={dx}, dy={dy}")),
+                    Err(e) => BatchStepResult::Error(format!("scroll failed: {e}")),
+                }
+            }
+
+            BatchAction::Screenshot {
+                max_width,
+                quality,
+                format,
+            } => {
+                let max_width = *max_width;
+                let quality = *quality;
+
+                // Always capture window region (no full_screen in batch).
+                let region = {
+                    let guard = self.ws_client.lock().await;
+                    let info = match guard.as_ref() {
+                        Some(c) => c.get_window_info().await.ok(),
+                        None => None,
+                    };
+                    drop(guard);
+                    info.map(|info| {
+                        let scale = info.scale_factor;
+                        (
+                            (info.content_x as f64 / scale).round() as i32,
+                            (info.content_y as f64 / scale).round() as i32,
+                            (info.content_width as f64 / scale).round() as i32,
+                            (info.content_height as f64 / scale).round() as i32,
+                        )
+                    })
+                };
+
+                let png_bytes = match region {
+                    Some((x, y, w, h)) => screenshot::capture_region(x, y, w, h).await,
+                    None => screenshot::capture_screenshot().await,
+                };
+
+                match png_bytes {
+                    Ok(raw_png) => {
+                        let mw = match max_width {
+                            Some(0) => None,
+                            Some(w) => Some(w),
+                            None => Some(800),
+                        };
+                        let q = match format.as_deref() {
+                            Some("png") => None,
+                            _ => Some(quality.unwrap_or(75)),
+                        };
+                        match screenshot::process_image(raw_png, mw, q) {
+                            Ok(processed) => {
+                                let b64 = base64::engine::general_purpose::STANDARD
+                                    .encode(&processed.bytes);
+                                BatchStepResult::Image {
+                                    base64: b64,
+                                    mime: processed.mime_type,
+                                }
+                            }
+                            Err(e) => {
+                                BatchStepResult::Error(format!("image processing failed: {e}"))
+                            }
+                        }
+                    }
+                    Err(e) => BatchStepResult::Error(format!("screenshot failed: {e}")),
+                }
+            }
+
+            BatchAction::WaitForIdle { timeout_ms } => {
+                if let Err(e) = self.ensure_connected().await {
+                    return BatchStepResult::Error(e);
+                }
+                let timeout = Duration::from_millis((*timeout_ms).unwrap_or(5000));
+                let start = tokio::time::Instant::now();
+
+                let client = self.ws_client.lock().await;
+                let Some(client) = client.as_ref() else {
+                    return BatchStepResult::Error("not connected".to_string());
+                };
+
+                let mut last_json = String::new();
+                while start.elapsed() < timeout {
+                    match client.request_snapshot().await {
+                        Ok(snapshot) => {
+                            let json = serde_json::to_string(&snapshot).unwrap_or_default();
+                            if json == last_json && !last_json.is_empty() {
+                                let ms = start.elapsed().as_millis();
+                                return BatchStepResult::Text(format!("settled in {ms}ms"));
+                            }
+                            last_json = json;
+                        }
+                        Err(e) => {
+                            return BatchStepResult::Error(format!("snapshot error: {e}"));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                BatchStepResult::Error(format!("timed out after {}ms", timeout.as_millis()))
+            }
+
+            BatchAction::ListElements {} => {
+                if let Err(e) = self.ensure_connected().await {
+                    return BatchStepResult::Error(e);
+                }
+                let client = self.ws_client.lock().await;
+                let Some(client) = client.as_ref() else {
+                    return BatchStepResult::Error("not connected".to_string());
+                };
+                match client.get_snapshot().await {
+                    Ok(snapshot) => {
+                        BatchStepResult::Text(format!("\n{}", format_tree(&snapshot, 0)))
+                    }
+                    Err(e) => BatchStepResult::Error(format!("failed to get tree: {e}")),
+                }
+            }
+
+            BatchAction::Sleep { ms } => {
+                let capped = (*ms).min(5000);
+                tokio::time::sleep(Duration::from_millis(capped)).await;
+                BatchStepResult::Text(format!("slept {capped}ms"))
+            }
+        }
     }
 }
 
@@ -789,6 +1032,53 @@ impl LuminaMcpServer {
         }
         format!("Timed out after {}ms", timeout.as_millis())
     }
+
+    #[tool(
+        description = "Execute a sequence of actions without round-tripping to the agent between steps. Actions run in order. Returns results for each action. Stops on first error unless continue_on_error is true."
+    )]
+    async fn batch(
+        &self,
+        Parameters(params): Parameters<BatchParams>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let total = params.actions.len();
+        if total == 0 {
+            return Ok(CallToolResult::error(vec![Content::text(
+                "No actions provided",
+            )]));
+        }
+
+        let continue_on_err = params.continue_on_error.unwrap_or(false);
+        let mut contents: Vec<Content> = Vec::new();
+        let mut had_error = false;
+
+        for (i, action) in params.actions.iter().enumerate() {
+            let step = format!("[{}/{}]", i + 1, total);
+            let name = batch_action_name(action);
+
+            match self.execute_batch_step(action).await {
+                BatchStepResult::Text(msg) => {
+                    contents.push(Content::text(format!("{step} {name} → {msg}")));
+                }
+                BatchStepResult::Image { base64, mime } => {
+                    contents.push(Content::text(format!("{step} {name} → ok")));
+                    contents.push(Content::image(base64, mime));
+                }
+                BatchStepResult::Error(msg) => {
+                    contents.push(Content::text(format!("{step} {name} → ERROR: {msg}")));
+                    had_error = true;
+                    if !continue_on_err {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if had_error {
+            Ok(CallToolResult::error(contents))
+        } else {
+            Ok(CallToolResult::success(contents))
+        }
+    }
 }
 
 #[tool_handler]
@@ -797,7 +1087,296 @@ impl ServerHandler for LuminaMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
                  click, hover, type_text, press_key, scroll, screenshot, wait_for_idle, \
-                 get_frame_stats, set_debug_overlay, get_tracing_snapshot.",
+                 get_frame_stats, set_debug_overlay, get_tracing_snapshot, batch.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- BatchAction deserialization -------------------------------------------
+
+    #[test]
+    fn deserialize_click_with_label() {
+        let json = r#"{"action": "click", "label": "Submit"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::Click { label: Some(l), .. } if l == "Submit"));
+    }
+
+    #[test]
+    fn deserialize_click_with_element_id() {
+        let json = r#"{"action": "click", "element_id": 42}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::Click { element_id: Some(42), .. }));
+    }
+
+    #[test]
+    fn deserialize_click_with_coordinates() {
+        let json = r#"{"action": "click", "x": 100.0, "y": 200.0}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        match action {
+            BatchAction::Click { x, y, .. } => {
+                assert_eq!(x, Some(100.0));
+                assert_eq!(y, Some(200.0));
+            }
+            _ => panic!("expected Click"),
+        }
+    }
+
+    #[test]
+    fn deserialize_hover() {
+        let json = r#"{"action": "hover", "element_id": 7}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::Hover { element_id: Some(7), .. }));
+    }
+
+    #[test]
+    fn deserialize_type_text() {
+        let json = r#"{"action": "type_text", "text": "hello world"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::TypeText { ref text } if text == "hello world"));
+    }
+
+    #[test]
+    fn deserialize_press_key() {
+        let json = r#"{"action": "press_key", "key": "enter"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::PressKey { ref key } if key == "enter"));
+    }
+
+    #[test]
+    fn deserialize_scroll() {
+        let json = r#"{"action": "scroll", "dy": -3}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        match action {
+            BatchAction::Scroll { dx, dy } => {
+                assert_eq!(dx, None);
+                assert_eq!(dy, Some(-3));
+            }
+            _ => panic!("expected Scroll"),
+        }
+    }
+
+    #[test]
+    fn deserialize_screenshot_defaults() {
+        let json = r#"{"action": "screenshot"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        match action {
+            BatchAction::Screenshot {
+                max_width,
+                quality,
+                format,
+            } => {
+                assert_eq!(max_width, None);
+                assert_eq!(quality, None);
+                assert_eq!(format, None);
+            }
+            _ => panic!("expected Screenshot"),
+        }
+    }
+
+    #[test]
+    fn deserialize_screenshot_with_options() {
+        let json = r#"{"action": "screenshot", "max_width": 1200, "quality": 90, "format": "png"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        match action {
+            BatchAction::Screenshot {
+                max_width,
+                quality,
+                format,
+            } => {
+                assert_eq!(max_width, Some(1200));
+                assert_eq!(quality, Some(90));
+                assert_eq!(format.as_deref(), Some("png"));
+            }
+            _ => panic!("expected Screenshot"),
+        }
+    }
+
+    #[test]
+    fn deserialize_wait_for_idle() {
+        let json = r#"{"action": "wait_for_idle", "timeout_ms": 3000}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::WaitForIdle {
+                timeout_ms: Some(3000)
+            }
+        ));
+    }
+
+    #[test]
+    fn deserialize_wait_for_idle_default_timeout() {
+        let json = r#"{"action": "wait_for_idle"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::WaitForIdle { timeout_ms: None }
+        ));
+    }
+
+    #[test]
+    fn deserialize_list_elements() {
+        let json = r#"{"action": "list_elements"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::ListElements {}));
+    }
+
+    #[test]
+    fn deserialize_sleep() {
+        let json = r#"{"action": "sleep", "ms": 500}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(action, BatchAction::Sleep { ms: 500 }));
+    }
+
+    #[test]
+    fn deserialize_unknown_action_fails() {
+        let json = r#"{"action": "explode"}"#;
+        assert!(serde_json::from_str::<BatchAction>(json).is_err());
+    }
+
+    #[test]
+    fn deserialize_type_text_missing_text_fails() {
+        let json = r#"{"action": "type_text"}"#;
+        assert!(serde_json::from_str::<BatchAction>(json).is_err());
+    }
+
+    #[test]
+    fn deserialize_sleep_missing_ms_fails() {
+        let json = r#"{"action": "sleep"}"#;
+        assert!(serde_json::from_str::<BatchAction>(json).is_err());
+    }
+
+    // -- BatchParams deserialization ------------------------------------------
+
+    #[test]
+    fn deserialize_batch_params_full_sequence() {
+        let json = r#"{
+            "actions": [
+                {"action": "click", "label": "Submit"},
+                {"action": "wait_for_idle"},
+                {"action": "screenshot"}
+            ]
+        }"#;
+        let params: BatchParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.actions.len(), 3);
+        assert_eq!(params.continue_on_error, None);
+    }
+
+    #[test]
+    fn deserialize_batch_params_with_continue_on_error() {
+        let json = r#"{
+            "actions": [{"action": "click", "label": "OK"}],
+            "continue_on_error": true
+        }"#;
+        let params: BatchParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.continue_on_error, Some(true));
+    }
+
+    #[test]
+    fn deserialize_batch_params_empty_actions() {
+        let json = r#"{"actions": []}"#;
+        let params: BatchParams = serde_json::from_str(json).unwrap();
+        assert!(params.actions.is_empty());
+    }
+
+    #[test]
+    fn deserialize_form_fill_sequence() {
+        let json = r#"{
+            "actions": [
+                {"action": "click", "label": "Name"},
+                {"action": "type_text", "text": "Alice"},
+                {"action": "press_key", "key": "tab"},
+                {"action": "type_text", "text": "alice@example.com"},
+                {"action": "click", "label": "Submit"},
+                {"action": "wait_for_idle"},
+                {"action": "screenshot"}
+            ]
+        }"#;
+        let params: BatchParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.actions.len(), 7);
+        assert!(matches!(params.actions[0], BatchAction::Click { .. }));
+        assert!(matches!(params.actions[1], BatchAction::TypeText { .. }));
+        assert!(matches!(params.actions[2], BatchAction::PressKey { .. }));
+        assert!(matches!(params.actions[3], BatchAction::TypeText { .. }));
+        assert!(matches!(params.actions[4], BatchAction::Click { .. }));
+        assert!(matches!(params.actions[5], BatchAction::WaitForIdle { .. }));
+        assert!(matches!(params.actions[6], BatchAction::Screenshot { .. }));
+    }
+
+    // -- batch_action_name ----------------------------------------------------
+
+    #[test]
+    fn action_names_match_serde_tags() {
+        let cases: Vec<(BatchAction, &str)> = vec![
+            (
+                BatchAction::Click {
+                    element_id: None,
+                    label: None,
+                    x: None,
+                    y: None,
+                },
+                "click",
+            ),
+            (
+                BatchAction::Hover {
+                    element_id: None,
+                    label: None,
+                    x: None,
+                    y: None,
+                },
+                "hover",
+            ),
+            (
+                BatchAction::TypeText {
+                    text: String::new(),
+                },
+                "type_text",
+            ),
+            (
+                BatchAction::PressKey {
+                    key: String::new(),
+                },
+                "press_key",
+            ),
+            (
+                BatchAction::Scroll {
+                    dx: None,
+                    dy: None,
+                },
+                "scroll",
+            ),
+            (
+                BatchAction::Screenshot {
+                    max_width: None,
+                    quality: None,
+                    format: None,
+                },
+                "screenshot",
+            ),
+            (
+                BatchAction::WaitForIdle { timeout_ms: None },
+                "wait_for_idle",
+            ),
+            (BatchAction::ListElements {}, "list_elements"),
+            (BatchAction::Sleep { ms: 100 }, "sleep"),
+        ];
+
+        for (action, expected_name) in &cases {
+            assert_eq!(
+                batch_action_name(action),
+                *expected_name,
+                "batch_action_name mismatch for {expected_name}"
+            );
+
+            // Verify the name matches the serde tag so output labels are consistent
+            let json = serde_json::to_string(action).unwrap();
+            assert!(
+                json.contains(&format!("\"action\":\"{expected_name}\"")),
+                "serde tag mismatch for {expected_name}: {json}"
+            );
+        }
     }
 }
