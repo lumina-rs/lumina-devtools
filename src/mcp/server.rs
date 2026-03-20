@@ -27,15 +27,20 @@ pub struct ConnectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchParams {
-    /// Name of the Lumina example to run.
-    pub example: String,
+    /// Name of a Lumina example to run (mutually exclusive with `bin`).
+    /// Runs `cargo run --example <name>`.
+    pub example: Option<String>,
+    /// Name of a cargo binary target to run (mutually exclusive with `example`).
+    /// Runs `cargo run --bin <name>`. If neither `example` nor `bin` is set,
+    /// runs the crate's default binary.
+    pub bin: Option<String>,
     /// Seconds to wait for devtools (default: 30).
     pub timeout_secs: Option<u64>,
     /// Cargo features to enable (e.g., "devtools" or "devtools-server").
     pub features: Option<String>,
     /// Project directory override. Useful when targeting a different project
-    /// (lumina vs lumina-ui) or a git worktree. If omitted, uses
-    /// LUMINA_PROJECT_DIR or the default.
+    /// (lumina vs lumina-ui vs lumina-builder) or a git worktree. If omitted,
+    /// uses LUMINA_PROJECT_DIR or the default.
     pub project_dir: Option<String>,
 }
 
@@ -458,8 +463,20 @@ impl LuminaMcpServer {
         }
     }
 
-    #[tool(description = "Launch a Lumina example app and connect to its devtools server")]
+    #[tool(
+        description = "Launch a Lumina app and connect to its devtools server. Specify `example` to run a cargo example, `bin` to run a binary target, or neither to run the crate's default binary. Set `project_dir` to target a different crate (e.g. lumina-builder)."
+    )]
     async fn launch(&self, Parameters(params): Parameters<LaunchParams>) -> String {
+        if params.example.is_some() && params.bin.is_some() {
+            return "Cannot specify both `example` and `bin` — pick one.".to_string();
+        }
+
+        let target_name = params
+            .example
+            .as_deref()
+            .or(params.bin.as_deref())
+            .unwrap_or("default binary");
+
         let timeout = Duration::from_secs(params.timeout_secs.unwrap_or(30));
         let url = self.ws_url.lock().await.clone();
 
@@ -473,13 +490,14 @@ impl LuminaMcpServer {
 
         if let Err(e) = launcher
             .launch(
-                &params.example,
+                params.example.as_deref(),
+                params.bin.as_deref(),
                 params.features.as_deref(),
                 params.project_dir.as_deref(),
             )
             .await
         {
-            return format!("Failed to launch {}: {e}", params.example);
+            return format!("Failed to launch {target_name}: {e}");
         }
 
         if let Err(e) = launcher.wait_for_devtools(&url, timeout).await {
@@ -491,7 +509,7 @@ impl LuminaMcpServer {
         match DevToolsClient::connect(&url).await {
             Ok(client) => {
                 *self.ws_client.lock().await = Some(client);
-                format!("Launched {} and connected at {url}", params.example)
+                format!("Launched {target_name} and connected at {url}")
             }
             Err(e) => format!("App running but connection failed: {e}"),
         }

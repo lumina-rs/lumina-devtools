@@ -1,4 +1,4 @@
-//! Launch Lumina examples as child processes.
+//! Launch Lumina apps as child processes (examples, binaries, or default targets).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,7 +34,7 @@ impl std::fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
-/// Manages a running Lumina example process.
+/// Manages a running Lumina app process.
 pub struct AppLauncher {
     child: Option<tokio::process::Child>,
     project_dir: PathBuf,
@@ -62,14 +62,15 @@ impl AppLauncher {
         }
     }
 
-    /// Launches a Lumina example by name.
+    /// Launches a Lumina app.
     ///
-    /// Optionally pass cargo `features` to enable (e.g. `"devtools-server"`)
-    /// and a `project_dir` override for targeting a different project or
-    /// git worktree.
+    /// Specify `example` to run `cargo run --example <name>`, `bin` to run
+    /// `cargo run --bin <name>`, or neither to run the crate's default binary.
+    /// Optionally pass cargo `features` to enable and a `project_dir` override.
     pub async fn launch(
         &mut self,
-        example: &str,
+        example: Option<&str>,
+        bin: Option<&str>,
         features: Option<&str>,
         project_dir: Option<&str>,
     ) -> Result<(), LaunchError> {
@@ -93,9 +94,13 @@ impl AppLauncher {
             None => "devtools".to_string(),
         };
 
-        let mut args = vec!["run", "--release", "--example", example];
-        args.push("--features");
-        args.push(&merged_features);
+        let mut args = vec!["run", "--release"];
+        if let Some(ex) = example {
+            args.extend(["--example", ex]);
+        } else if let Some(b) = bin {
+            args.extend(["--bin", b]);
+        }
+        args.extend(["--features", &merged_features]);
 
         let mut cmd = tokio::process::Command::new("cargo");
         cmd.args(&args)
@@ -181,7 +186,7 @@ impl AppLauncher {
         lines[start..].join("\n")
     }
 
-    /// Kills the running example and its entire process group.
+    /// Kills the running app and its entire process group.
     pub async fn kill(&mut self) -> Result<(), LaunchError> {
         if let Some(mut child) = self.child.take() {
             kill_process_group(&child);
@@ -191,7 +196,7 @@ impl AppLauncher {
         Ok(())
     }
 
-    /// Returns true if an example is currently running.
+    /// Returns true if an app is currently running.
     pub fn is_running(&self) -> bool {
         self.child.is_some()
     }
