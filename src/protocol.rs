@@ -75,6 +75,12 @@ pub struct WireFrameCapture {
     pub quad_count: u32,
     pub text_region_count: u32,
     pub render_target_count: u32,
+    /// GPU timing from the previous frame (one frame delayed to avoid stalls).
+    ///
+    /// Present when the `gpu-profiling` feature is enabled on lumina and the
+    /// device supports `TIMESTAMP_QUERY`. `None` on first frame or when unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_timing: Option<WireGpuFrameTiming>,
 }
 
 /// A single render phase within a frame capture.
@@ -84,6 +90,29 @@ pub struct WireCapturePhase {
     pub draw_calls: u32,
     pub instances: u32,
     pub render_target_size: (u32, u32),
+    /// GPU execution time for this phase in microseconds.
+    ///
+    /// Present when GPU profiling is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_us: Option<f64>,
+}
+
+/// GPU timing summary for an entire frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireGpuFrameTiming {
+    /// Per-pass GPU timing results.
+    pub passes: Vec<WireGpuPassTiming>,
+    /// Total GPU frame time in microseconds.
+    pub gpu_total_us: f64,
+}
+
+/// GPU timing for a single render pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireGpuPassTiming {
+    /// Pass label (e.g., "sdf_render", "blur", "composite").
+    pub label: String,
+    /// GPU execution time in microseconds.
+    pub gpu_us: f64,
 }
 
 /// Events emitted by the inspected app to keep tools synchronized.
@@ -300,12 +329,21 @@ impl From<LuminaCommand> for InspectorCommand {
 
 impl From<lumina::FrameCapture> for WireFrameCapture {
     fn from(fc: lumina::FrameCapture) -> Self {
+        let gpu_timing = fc.gpu_timing.map(|t| WireGpuFrameTiming {
+            passes: t.passes.into_iter().map(|p| WireGpuPassTiming {
+                label: p.label.to_string(),
+                gpu_us: p.gpu_us,
+            }).collect(),
+            gpu_total_us: t.gpu_total_us,
+        });
+
         Self {
             frame_number: fc.frame_number,
             phases: fc.phases.into_iter().map(Into::into).collect(),
             quad_count: fc.quad_count,
             text_region_count: fc.text_region_count,
             render_target_count: fc.render_target_count,
+            gpu_timing,
         }
     }
 }
@@ -317,6 +355,7 @@ impl From<lumina::CapturePhase> for WireCapturePhase {
             draw_calls: cp.draw_calls,
             instances: cp.instances,
             render_target_size: cp.render_target_size,
+            gpu_us: cp.gpu_us,
         }
     }
 }
@@ -523,10 +562,12 @@ mod tests {
                 draw_calls: 5,
                 instances: 120,
                 render_target_size: (1920, 1080),
+                gpu_us: None,
             }],
             quad_count: 200,
             text_region_count: 15,
             render_target_count: 3,
+            gpu_timing: None,
         };
         let msg = ProtocolMessage::FrameCapture(capture);
         let json = serde_json::to_string(&msg).unwrap();

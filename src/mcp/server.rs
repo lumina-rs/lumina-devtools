@@ -593,6 +593,12 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
     let min_draws = total_draws.iter().copied().min().unwrap_or(0);
     let max_draws = total_draws.iter().copied().max().unwrap_or(0);
 
+    // GPU timing stats (from frames that have timing data)
+    let gpu_totals: Vec<f64> = captures
+        .iter()
+        .filter_map(|c| c.gpu_timing.as_ref().map(|t| t.gpu_total_us))
+        .collect();
+
     let mut s = format!(
         "Frame stats ({} frames captured):\n\
          \n  Draw calls:        avg={:.1}  min={}  max={}\
@@ -608,18 +614,48 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
         avg_rt,
     );
 
+    // GPU timing summary
+    if !gpu_totals.is_empty() {
+        let gpu_n = gpu_totals.len() as f64;
+        let avg_gpu = gpu_totals.iter().sum::<f64>() / gpu_n;
+        let min_gpu = gpu_totals.iter().cloned().reduce(f64::min).unwrap_or(0.0);
+        let max_gpu = gpu_totals.iter().cloned().reduce(f64::max).unwrap_or(0.0);
+        s.push_str(&format!(
+            "\n  GPU frame time:    avg={:.0}us  min={:.0}us  max={:.0}us\n",
+            avg_gpu, min_gpu, max_gpu,
+        ));
+    }
+
     // Per-phase breakdown from the last capture
     if let Some(last) = captures.last() {
         s.push_str("\nPhases (last frame):\n");
         for phase in &last.phases {
+            let gpu_str = phase.gpu_us
+                .map(|us| format!("  gpu={:.0}us", us))
+                .unwrap_or_default();
             s.push_str(&format!(
-                "  {} — {} draw calls, {} instances, {}x{}\n",
+                "  {} — {} draw calls, {} instances, {}x{}{}\n",
                 phase.name,
                 phase.draw_calls,
                 phase.instances,
                 phase.render_target_size.0,
                 phase.render_target_size.1,
+                gpu_str,
             ));
+        }
+
+        // GPU pass breakdown from last frame
+        if let Some(ref timing) = last.gpu_timing {
+            s.push_str(&format!(
+                "\nGPU timeline (last frame, total={:.0}us):\n",
+                timing.gpu_total_us,
+            ));
+            for pass in &timing.passes {
+                s.push_str(&format!(
+                    "  {:<24} {:.0}us\n",
+                    pass.label, pass.gpu_us,
+                ));
+            }
         }
     }
     s
