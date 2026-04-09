@@ -69,6 +69,10 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 - Default port 9229 (matches Node.js inspector convention), configurable via `DevToolsServer::new(port)`
 - Zero overhead for apps that don't depend on this crate — inspection is strictly opt-in
 
+## Working Style
+
+**When you find an adjacent fix the current task actually depends on, do it inline.** Reflexive deferral — fragmenting a small, load-bearing fix into a TODO or follow-up plan to keep the current change "pure" — is its own failure mode, opposite to scope creep but no less wasteful. Quantify before you defer: count the lines, name the concepts. If the adjacent work is small, bounded, and required for the task to function end-to-end, it *is* part of the task. The cost of doing it now is small; the cost of context-switching back later — re-reading the code, re-deriving the design, re-loading the bug into your head — is almost always larger than the work itself. Disclose what you did and offer to split the commit if review hygiene matters.
+
 ## Git Worktrees
 
 **Worktrees must be created in `<workspace>/` as siblings to the real project directories.** The lumina projects (`lumina`, `lumina-ui`, `lumina-devtools`, `lumina-bevy`, `lumina-builder`, `lumina-orbital`, etc.) depend on each other via relative `path = "../lumina"` style paths in their `Cargo.toml` files. If a worktree is created in a nested or unrelated directory, these relative paths will break and the project won't compile.
