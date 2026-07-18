@@ -47,6 +47,10 @@ use crate::protocol::{
 use lumina::layout::ViewTree;
 use lumina::tools::InspectorEvent as LuminaEvent;
 
+/// Shared slot for the callback that wakes the app's event loop when an
+/// inbound command arrives (see [`DevToolsServer::set_wake_hook`]).
+type WakeHook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
 /// Errors returned by [`DevToolsServer::start`].
 #[derive(Debug)]
 pub enum DevToolsError {
@@ -94,6 +98,9 @@ pub struct DevToolsServer {
     frame_capture_enabled: Arc<AtomicBool>,
     /// Whether tracing forwarding is enabled.
     tracing_enabled: Arc<AtomicBool>,
+    /// Called from the WS thread when a command arrives, so an idle app
+    /// can wake its event loop and drain the command queue.
+    wake_hook: WakeHook,
 }
 
 impl DevToolsServer {
@@ -109,7 +116,22 @@ impl DevToolsServer {
             running: Arc::new(Mutex::new(false)),
             frame_capture_enabled: Arc::new(AtomicBool::new(false)),
             tracing_enabled: Arc::new(AtomicBool::new(false)),
+            wake_hook: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Sets a hook invoked whenever a command arrives from a connected tool.
+    ///
+    /// Apps that idle their event loop (`ControlFlow::Wait`) only drain
+    /// devtools commands when a frame runs. Registering a hook that calls
+    /// `window.request_redraw()` lets inbound commands wake the loop so
+    /// they are processed promptly instead of waiting for the next event.
+    ///
+    /// The hook is called from the WebSocket thread, so it must be `Send`
+    /// and cheap; `request_redraw` is both. May be set before or after
+    /// [`start`](Self::start).
+    pub fn set_wake_hook(&self, hook: impl Fn() + Send + 'static) {
+        *self.wake_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Starts the WebSocket server on a background thread.
@@ -136,6 +158,7 @@ impl DevToolsServer {
 
         *self.running.lock().unwrap() = true;
         let running = Arc::clone(&self.running);
+        let wake_hook = Arc::clone(&self.wake_hook);
         let port = self.port;
 
         let handle = thread::Builder::new()
@@ -143,7 +166,7 @@ impl DevToolsServer {
             .spawn(move || {
                 let _span = info_span!("devtools_ws_server", port = port).entered();
                 info!("DevTools server listening on ws://127.0.0.1:{}", port);
-                server_loop(listener, outbound_rx, inbound_tx, running);
+                server_loop(listener, outbound_rx, inbound_tx, running, wake_hook);
                 info!("DevTools server stopped");
             })
             .map_err(DevToolsError::BindFailed)?;
@@ -168,9 +191,7 @@ impl DevToolsServer {
     pub fn start_with_tracing(&mut self) -> Result<(), DevToolsError> {
         self.start()?;
 
-        let trace_tx = self
-            .tracing_sync_sender(4096)
-            .expect("server just started");
+        let trace_tx = self.tracing_sync_sender(4096).expect("server just started");
         let enabled_flag = self.tracing_enabled_flag();
         let forwarder = crate::TracingForwarder::new(trace_tx, enabled_flag);
 
@@ -205,11 +226,7 @@ impl DevToolsServer {
     /// // In RedrawRequested, after rendering:
     /// devtools.tick(&view_tree, Some(&mut renderer));
     /// ```
-    pub fn tick(
-        &self,
-        view_tree: &ViewTree,
-        renderer: Option<&mut lumina::Renderer>,
-    ) {
+    pub fn tick(&self, view_tree: &ViewTree, renderer: Option<&mut lumina::Renderer>) {
         self.broadcast_snapshot(view_tree);
         self.handle_commands(renderer);
     }
@@ -235,11 +252,7 @@ impl DevToolsServer {
         }
     }
 
-    fn handle_command(
-        &self,
-        cmd: InspectorCommand,
-        renderer: &mut Option<&mut lumina::Renderer>,
-    ) {
+    fn handle_command(&self, cmd: InspectorCommand, renderer: &mut Option<&mut lumina::Renderer>) {
         match cmd {
             InspectorCommand::EnableFrameCapture => self.enable_frame_capture(),
             InspectorCommand::DisableFrameCapture => self.disable_frame_capture(),
@@ -265,21 +278,26 @@ impl DevToolsServer {
                 }
             }
             InspectorCommand::RequestWindowInfo => {
-                if let Some(r) = renderer {
-                    if let Some(info) = r.window_content_origin() {
-                        let msg = ProtocolMessage::WindowInfo {
-                            content_x: info.0,
-                            content_y: info.1,
-                            content_width: info.2,
-                            content_height: info.3,
-                            scale_factor: info.4,
-                        };
-                        if let (Some(tx), Ok(json)) =
-                            (&self.outbound_tx, serde_json::to_string(&msg))
-                        {
-                            let _ = tx.send(json);
-                        }
+                if let Some(r) = renderer
+                    && let Some(info) = r.window_content_origin()
+                {
+                    let msg = ProtocolMessage::WindowInfo {
+                        content_x: info.0,
+                        content_y: info.1,
+                        content_width: info.2,
+                        content_height: info.3,
+                        scale_factor: info.4,
+                    };
+                    if let (Some(tx), Ok(json)) = (&self.outbound_tx, serde_json::to_string(&msg)) {
+                        let _ = tx.send(json);
                     }
+                }
+            }
+            InspectorCommand::Resize { width, height } => {
+                if let Some(r) = renderer
+                    && !r.request_inner_size(width, height)
+                {
+                    warn!("Resize request rejected: {width}x{height}");
                 }
             }
             _ => {} // RequestSnapshot, Highlight, Select, etc.
@@ -480,6 +498,7 @@ fn server_loop(
     outbound_rx: Receiver<String>,
     inbound_tx: Sender<InspectorCommand>,
     running: Arc<Mutex<bool>>,
+    wake_hook: WakeHook,
 ) {
     let mut clients: Vec<WebSocket<TcpStream>> = Vec::new();
     let mut last_snapshot: Option<String> = None;
@@ -502,7 +521,7 @@ fn server_loop(
         }
 
         // 3. Read inbound messages from clients
-        read_client_messages(&mut clients, &inbound_tx);
+        read_client_messages(&mut clients, &inbound_tx, &wake_hook);
 
         // Brief sleep to avoid busy-spinning
         thread::sleep(Duration::from_millis(2));
@@ -586,8 +605,10 @@ fn broadcast(clients: &mut Vec<WebSocket<TcpStream>>, json: &str) {
 fn read_client_messages(
     clients: &mut Vec<WebSocket<TcpStream>>,
     inbound_tx: &Sender<InspectorCommand>,
+    wake_hook: &WakeHook,
 ) {
     let mut disconnected = Vec::new();
+    let mut received_command = false;
 
     for (i, ws) in clients.iter_mut().enumerate() {
         loop {
@@ -596,6 +617,7 @@ fn read_client_messages(
                     Ok(ProtocolMessage::Command(cmd)) => {
                         debug!("Received command: {:?}", cmd);
                         let _ = inbound_tx.send(cmd);
+                        received_command = true;
                     }
                     Ok(_) => {
                         debug!("Ignoring non-command message from client");
@@ -631,5 +653,10 @@ fn read_client_messages(
     for i in disconnected.into_iter().rev() {
         info!("Removing disconnected client");
         clients.swap_remove(i);
+    }
+
+    // Wake the app's event loop so an idle app drains the queue promptly.
+    if received_command && let Some(hook) = wake_hook.lock().unwrap().as_ref() {
+        hook();
     }
 }

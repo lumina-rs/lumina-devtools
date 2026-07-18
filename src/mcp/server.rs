@@ -103,6 +103,16 @@ pub struct ScreenshotParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResizeParams {
+    /// Target window content width in logical pixels.
+    pub width: f32,
+    /// Target window content height in logical pixels.
+    pub height: f32,
+    /// Maximum milliseconds to wait for the size to settle (default: 3000).
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitForIdleParams {
     /// Maximum wait time in milliseconds (default: 5000).
     pub timeout_ms: Option<u64>,
@@ -497,13 +507,10 @@ fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String 
     let b = &node.bounds;
     let type_badge = abbreviate_type(&node.type_name);
 
-    // Smart display label: prefer a11y label, then role hint, then dimensions
-    let display_label = if let Some(lbl) = &node.label {
-        lbl.clone()
-    } else if node.role.is_some() && node.type_name != "View" {
-        format_dims(b[2], b[3])
-    } else {
-        format_dims(b[2], b[3])
+    // Smart display label: prefer the a11y label, fall back to dimensions
+    let display_label = match &node.label {
+        Some(lbl) => lbl.clone(),
+        None => format_dims(b[2], b[3]),
     };
 
     let mut s = format!(
@@ -630,7 +637,8 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
     if let Some(last) = captures.last() {
         s.push_str("\nPhases (last frame):\n");
         for phase in &last.phases {
-            let gpu_str = phase.gpu_us
+            let gpu_str = phase
+                .gpu_us
                 .map(|us| format!("  gpu={:.0}us", us))
                 .unwrap_or_default();
             s.push_str(&format!(
@@ -651,10 +659,7 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
                 timing.gpu_total_us,
             ));
             for pass in &timing.passes {
-                s.push_str(&format!(
-                    "  {:<24} {:.0}us\n",
-                    pass.label, pass.gpu_us,
-                ));
+                s.push_str(&format!("  {:<24} {:.0}us\n", pass.label, pass.gpu_us,));
             }
         }
     }
@@ -1038,6 +1043,129 @@ impl LuminaMcpServer {
         }
     }
 
+    #[tool(
+        description = "Resize the app window to a target content size in logical pixels (desktop only — the devtools server does not run on wasm). This is a request to the windowing system: the window manager may clamp it (minimum window size, display bounds), so the reported size is the actual resulting content size, which can differ from the target. A clamped resize is a normal outcome, not an error."
+    )]
+    async fn resize(&self, Parameters(params): Parameters<ResizeParams>) -> String {
+        let (w, h) = (params.width, params.height);
+        if !w.is_finite()
+            || !h.is_finite()
+            || !(1.0..=16384.0).contains(&w)
+            || !(1.0..=16384.0).contains(&h)
+        {
+            return format!(
+                "Invalid size {w}x{h}: width and height must be between 1 and 16384 logical pixels"
+            );
+        }
+
+        if let Err(e) = self.ensure_connected().await {
+            return format!("Error: {e}");
+        }
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return "Not connected".to_string();
+        };
+
+        let logical = |info: &ws_client::WindowInfo| {
+            (
+                info.content_width as f64 / info.scale_factor,
+                info.content_height as f64 / info.scale_factor,
+            )
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
+
+        let initial = client.get_window_info().await.ok().map(|i| logical(&i));
+
+        if let Err(e) = client
+            .send_command(crate::protocol::InspectorCommand::Resize {
+                width: w,
+                height: h,
+            })
+            .await
+        {
+            return format!("Failed to send resize command: {e}");
+        }
+
+        // request_inner_size is a request: window managers clamp it and may
+        // apply it asynchronously. Poll until the size settles — at the
+        // target, or stably away from it — and report what actually happened.
+        let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(3000));
+        let start = tokio::time::Instant::now();
+        let mut prev: Option<(f64, f64)> = None;
+        let mut stable_polls = 0u32;
+
+        let outcome = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let info = match client.get_window_info().await {
+                Ok(info) => info,
+                Err(e) => {
+                    if start.elapsed() >= timeout {
+                        break Err(format!(
+                            "Window info unavailable while waiting for resize: {e}"
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let (lw, lh) = logical(&info);
+
+            match prev {
+                Some((pw, ph)) if close(lw, pw) && close(lh, ph) => stable_polls += 1,
+                _ => stable_polls = 0,
+            }
+            prev = Some((lw, lh));
+
+            let at_target = close(lw, w as f64) && close(lh, h as f64);
+
+            // Require consecutive matching readings even at the target: the
+            // window manager can revise a granted size asynchronously (e.g.
+            // macOS enforcing its minimum after initially reporting the
+            // requested size), and a single reading would report that lie.
+            if at_target && stable_polls >= 2 {
+                break Ok((lw, lh, true));
+            }
+
+            // Only treat a repeated reading as "settled away from target"
+            // once the size has moved off its initial value — otherwise the
+            // pre-resize size would be mistaken for a clamped result.
+            let moved = match initial {
+                Some((iw, ih)) => !(close(lw, iw) && close(lh, ih)),
+                None => true,
+            };
+            if !at_target && moved && stable_polls >= 3 {
+                break Ok((lw, lh, false));
+            }
+
+            if start.elapsed() >= timeout {
+                if moved || at_target {
+                    break Ok((lw, lh, at_target));
+                }
+                break Err(format!(
+                    "Window size did not change from {:.0}x{:.0} within {}ms — the request may have been \
+                     clamped to the current size (e.g. by min_inner_size) or ignored",
+                    lw,
+                    lh,
+                    timeout.as_millis()
+                ));
+            }
+        };
+
+        // The window may have moved or changed size — drop the cached
+        // content origin so click/hover re-query it.
+        *self.window_origin.lock().await = None;
+
+        match outcome {
+            Ok((lw, lh, at_target)) if at_target => {
+                format!("Resized to {lw:.0}x{lh:.0} logical px")
+            }
+            Ok((lw, lh, _)) => format!(
+                "Requested {w:.0}x{h:.0}, settled at {lw:.0}x{lh:.0} logical px (clamped by the window manager)"
+            ),
+            Err(e) => e,
+        }
+    }
+
     #[tool(description = "Wait for the UI to become idle (animations settled)")]
     async fn wait_for_idle(&self, Parameters(params): Parameters<WaitForIdleParams>) -> String {
         if let Err(e) = self.ensure_connected().await {
@@ -1122,8 +1250,9 @@ impl ServerHandler for LuminaMcpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
-                 click, hover, type_text, press_key, scroll, screenshot, wait_for_idle, \
-                 get_frame_stats, set_debug_overlay, get_tracing_snapshot, batch.",
+                 click, hover, type_text, press_key, scroll, resize, screenshot, \
+                 wait_for_idle, get_frame_stats, set_debug_overlay, \
+                 get_tracing_snapshot, batch.",
         )
     }
 }
@@ -1145,7 +1274,13 @@ mod tests {
     fn deserialize_click_with_element_id() {
         let json = r#"{"action": "click", "element_id": 42}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::Click { element_id: Some(42), .. }));
+        assert!(matches!(
+            action,
+            BatchAction::Click {
+                element_id: Some(42),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1165,7 +1300,13 @@ mod tests {
     fn deserialize_hover() {
         let json = r#"{"action": "hover", "element_id": 7}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::Hover { element_id: Some(7), .. }));
+        assert!(matches!(
+            action,
+            BatchAction::Hover {
+                element_id: Some(7),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1285,6 +1426,31 @@ mod tests {
         assert!(serde_json::from_str::<BatchAction>(json).is_err());
     }
 
+    // -- ResizeParams deserialization -----------------------------------------
+
+    #[test]
+    fn deserialize_resize_params() {
+        let json = r#"{"width": 600.0, "height": 400.0}"#;
+        let params: ResizeParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.width, 600.0);
+        assert_eq!(params.height, 400.0);
+        assert_eq!(params.timeout_ms, None);
+    }
+
+    #[test]
+    fn deserialize_resize_params_with_timeout() {
+        let json = r#"{"width": 1024, "height": 768, "timeout_ms": 5000}"#;
+        let params: ResizeParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.width, 1024.0);
+        assert_eq!(params.timeout_ms, Some(5000));
+    }
+
+    #[test]
+    fn deserialize_resize_params_missing_height_fails() {
+        let json = r#"{"width": 600.0}"#;
+        assert!(serde_json::from_str::<ResizeParams>(json).is_err());
+    }
+
     // -- BatchParams deserialization ------------------------------------------
 
     #[test]
@@ -1371,19 +1537,8 @@ mod tests {
                 },
                 "type_text",
             ),
-            (
-                BatchAction::PressKey {
-                    key: String::new(),
-                },
-                "press_key",
-            ),
-            (
-                BatchAction::Scroll {
-                    dx: None,
-                    dy: None,
-                },
-                "scroll",
-            ),
+            (BatchAction::PressKey { key: String::new() }, "press_key"),
+            (BatchAction::Scroll { dx: None, dy: None }, "scroll"),
             (
                 BatchAction::Screenshot {
                     max_width: None,

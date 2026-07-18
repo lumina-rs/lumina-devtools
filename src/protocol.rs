@@ -40,7 +40,6 @@ pub struct WidgetSnapshot {
     pub children: Vec<WidgetSnapshot>,
 
     // === Accessibility attributes ===
-
     /// Semantic role (e.g., "Button", "Tab", "MenuItem"). Absent for generic containers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -167,6 +166,17 @@ pub enum InspectorCommand {
     DisableTracing,
     /// Request the window's position and content area size.
     RequestWindowInfo,
+    /// Request a new window content size in logical pixels.
+    ///
+    /// This is a request to the windowing system: the window manager may
+    /// clamp the size or apply it asynchronously. Query the actual size
+    /// afterwards via `RequestWindowInfo` rather than assuming success.
+    Resize {
+        /// Target content width in logical pixels.
+        width: f32,
+        /// Target content height in logical pixels.
+        height: f32,
+    },
 }
 
 /// Top-level protocol message wrapper.
@@ -305,7 +315,8 @@ impl InspectorCommand {
             | Self::QueryDebugOverlay
             | Self::EnableTracing { .. }
             | Self::DisableTracing
-            | Self::RequestWindowInfo => None,
+            | Self::RequestWindowInfo
+            | Self::Resize { .. } => None,
         }
     }
 }
@@ -319,6 +330,7 @@ impl From<LuminaCommand> for InspectorCommand {
             LuminaCommand::ClearSelection => Self::ClearSelection,
             LuminaCommand::SetProperty { id, key, value } => Self::SetProperty { id, key, value },
             LuminaCommand::RequestWindowInfo => Self::RequestWindowInfo,
+            LuminaCommand::Resize { width, height } => Self::Resize { width, height },
         }
     }
 }
@@ -330,10 +342,14 @@ impl From<LuminaCommand> for InspectorCommand {
 impl From<lumina::FrameCapture> for WireFrameCapture {
     fn from(fc: lumina::FrameCapture) -> Self {
         let gpu_timing = fc.gpu_timing.map(|t| WireGpuFrameTiming {
-            passes: t.passes.into_iter().map(|p| WireGpuPassTiming {
-                label: p.label.to_string(),
-                gpu_us: p.gpu_us,
-            }).collect(),
+            passes: t
+                .passes
+                .into_iter()
+                .map(|p| WireGpuPassTiming {
+                    label: p.label.to_string(),
+                    gpu_us: p.gpu_us,
+                })
+                .collect(),
             gpu_total_us: t.gpu_total_us,
         });
 
@@ -499,10 +515,50 @@ mod tests {
                 target: None,
             },
             InspectorCommand::DisableTracing,
+            InspectorCommand::Resize {
+                width: 600.0,
+                height: 400.0,
+            },
         ];
 
         for cmd in commands {
             assert!(cmd.into_lumina_command().is_none());
+        }
+    }
+
+    #[test]
+    fn resize_command_wire_format() {
+        let cmd = InspectorCommand::Resize {
+            width: 600.0,
+            height: 400.0,
+        };
+        let msg = ProtocolMessage::Command(cmd);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"method\":\"Resize\""));
+
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::Command(InspectorCommand::Resize { width, height }) => {
+                assert_eq!(width, 600.0);
+                assert_eq!(height, 400.0);
+            }
+            _ => panic!("expected Resize command"),
+        }
+    }
+
+    #[test]
+    fn resize_command_converts_from_lumina() {
+        let lumina_cmd = LuminaCommand::Resize {
+            width: 1024.0,
+            height: 768.0,
+        };
+        let wire: InspectorCommand = lumina_cmd.into();
+        match wire {
+            InspectorCommand::Resize { width, height } => {
+                assert_eq!(width, 1024.0);
+                assert_eq!(height, 768.0);
+            }
+            _ => panic!("expected Resize"),
         }
     }
 
