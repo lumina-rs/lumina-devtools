@@ -212,7 +212,9 @@ impl DevToolsClient {
         match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
             Ok(Ok(info)) => Ok(info),
             Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => Err(ClientError::ReceiveFailed("window info request timed out".into())),
+            Err(_) => Err(ClientError::ReceiveFailed(
+                "window info request timed out".into(),
+            )),
         }
     }
 

@@ -246,7 +246,10 @@ mod tests {
     #[test]
     fn unique_temp_path_does_not_create_file() {
         let path = unique_temp_path(".png");
-        assert!(!path.exists(), "path should not exist yet — screencapture creates it");
+        assert!(
+            !path.exists(),
+            "path should not exist yet — screencapture creates it"
+        );
     }
 
     #[test]
@@ -264,9 +267,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires macOS screen recording permission"]
     async fn capture_screenshot_returns_valid_png() {
-        let bytes = capture_screenshot().await.expect("capture_screenshot failed");
-        assert!(bytes.len() > PNG_HEADER.len(), "screenshot too small ({} bytes)", bytes.len());
-        assert_eq!(&bytes[..8], &PNG_HEADER, "screenshot does not have PNG header");
+        let bytes = capture_screenshot()
+            .await
+            .expect("capture_screenshot failed");
+        assert!(
+            bytes.len() > PNG_HEADER.len(),
+            "screenshot too small ({} bytes)",
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[..8],
+            &PNG_HEADER,
+            "screenshot does not have PNG header"
+        );
     }
 
     #[tokio::test]
@@ -275,8 +288,16 @@ mod tests {
         let bytes = capture_region(0, 0, 100, 100)
             .await
             .expect("capture_region failed");
-        assert!(bytes.len() > PNG_HEADER.len(), "screenshot too small ({} bytes)", bytes.len());
-        assert_eq!(&bytes[..8], &PNG_HEADER, "screenshot does not have PNG header");
+        assert!(
+            bytes.len() > PNG_HEADER.len(),
+            "screenshot too small ({} bytes)",
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[..8],
+            &PNG_HEADER,
+            "screenshot does not have PNG header"
+        );
     }
 
     #[tokio::test]
@@ -292,9 +313,14 @@ mod tests {
         };
 
         let before = count_pngs();
-        let _ = capture_screenshot().await.expect("capture_screenshot failed");
+        let _ = capture_screenshot()
+            .await
+            .expect("capture_screenshot failed");
         let after = count_pngs();
 
-        assert!(after <= before, "temp file not cleaned up: before={before}, after={after}");
+        assert!(
+            after <= before,
+            "temp file not cleaned up: before={before}, after={after}"
+        );
     }
 }
