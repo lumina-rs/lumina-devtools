@@ -19,7 +19,7 @@ path = "src/bin/lumina_mcp.rs"
 required-features = ["mcp"]
 
 [dependencies]
-lumina = { path = "../lumina", features = ["dev-tools", "gpu-profiler"] }
+lumina = { path = "../lumina", features = ["devtools", "gpu-profiler"] }
 
 # Serialization for the inspector protocol
 serde = { version = "1", features = ["derive"] }
