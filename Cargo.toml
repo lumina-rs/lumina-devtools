@@ -30,6 +30,13 @@ tungstenite = "0.28"
 
 # Tracing (structured diagnostics, replaces log)
 tracing = "0.1"
+
+# Input replayed into a running app is delivered as winit window events so it
+# takes the app's real input path (websocket feature).
+winit = { version = "0.30", optional = true }
+
+# Screenshots cross the protocol as base64 PNG inside JSON.
+base64 = "0.22"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 # WASM bridge (optional, only meaningful on wasm32 targets)
@@ -40,28 +47,29 @@ js-sys = { version = "0.3", optional = true }
 rmcp = { version = "1.1", features = ["server", "macros", "transport-io"], optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "process", "time", "sync"], optional = true }
 tokio-tungstenite = { version = "0.28", optional = true }
-enigo = { version = "0.6", optional = true }
 futures-util = { version = "0.3", optional = true }
-base64 = { version = "0.22", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
-tempfile = { version = "3", optional = true }
 schemars = { version = "1", optional = true }
 anyhow = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 
+# Full-screen screenshots ask the XDG desktop portal first — the one path
+# that works on every Wayland compositor and X11 alike — before falling back
+# to desktop-specific tools.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.11", default-features = false, features = ["tokio"], optional = true }
+
 [features]
 default = ["websocket"]
-websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter"]
+websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit"]
 debug-overlay = ["lumina/debug-overlay"]
 wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]
 mcp = [
     "dep:rmcp",
     "dep:tokio",
     "dep:tokio-tungstenite",
-    "dep:enigo",
     "dep:futures-util",
-    "dep:base64",
-    "dep:tempfile",
+    "dep:ashpd",
     "tracing-subscriber/fmt",
     "tracing-subscriber/env-filter",
     "dep:schemars",

@@ -29,18 +29,44 @@ use lumina_devtools::DevToolsServer;
 let mut devtools = DevToolsServer::new(9229);
 devtools.start().expect("failed to start devtools server");
 
-// In your render loop:
-devtools.broadcast_snapshot(&view_tree);
-devtools.process_commands(|cmd| {
-    match cmd {
-        InspectorCommand::Highlight { id } => { /* highlight node */ }
-        InspectorCommand::Select { id } => { /* select node */ }
-        _ => {}
+// At the top of each frame, before layout — replay input that tools
+// (such as the MCP server) injected, through your normal event path:
+for input in devtools.drain_input(Some(&mut renderer)) {
+    match input {
+        InjectedInput::Window(event) => { /* your winit window_event handler */ }
+        InjectedInput::Text(event) => { renderer.dispatch_text_input(&mut view_tree, event); }
     }
-});
+}
+
+// After rendering:
+devtools.tick(&view_tree, Some(&mut renderer));
 ```
 
 Then connect from Lumina Builder (or any WebSocket client) at `ws://localhost:9229`.
+
+## MCP server
+
+`lumina-mcp` (feature `mcp`) lets an AI agent launch, inspect, drive, and
+screenshot a Lumina app. Interaction never touches the OS input stack or
+needs the window's position on screen, so it works the same on Wayland, X11,
+macOS, and Windows:
+
+- **Input** (`click`, `hover`, `type_text`, `press_key`, `scroll`) is sent
+  over the protocol in window-content coordinates and replayed by the app
+  through its own event path. A tool call returns once the app has
+  dispatched the input and rendered a frame.
+- **Window screenshots** are read back from the app's swapchain by the app
+  itself — exact window content, no decorations, no overlapping windows. If
+  the surface cannot be read back, the OS captures the screen instead,
+  cropped to the window where the platform reports a position.
+- **Full-screen screenshots** (`full_screen: true`) go through the OS. On
+  Linux the XDG desktop portal is asked first — it works on every Wayland
+  compositor and on X11 — then `spectacle` (KDE), `gnome-screenshot`,
+  `grim` (wlroots), and ImageMagick's `import` (X11) in turn. macOS uses
+  `screencapture`. The first portal use may show a permission prompt; if
+  nobody answers it within 15 seconds the fallbacks run.
+
+Nothing X11-specific is required on Linux.
 
 ## Architecture
 
@@ -67,10 +93,13 @@ All messages are JSON. The protocol is intentionally small.
 
 - **Snapshot** — full widget tree on connect or on request
 - **Event** — incremental diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
+- **WindowInfo** — content-area size and scale (position too, where the platform exposes one)
+- **InputAck** — an `InjectInput` was replayed and a frame rendered, or rejected with a reason
+- **Screenshot** / **ScreenshotFailed** — the frame read back from the swapchain as PNG, or why it could not be
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`
 
 See [docs/protocol.md](docs/protocol.md) for message format details and examples.
 
@@ -80,6 +109,7 @@ See [docs/protocol.md](docs/protocol.md) for message format details and examples
 |---------|---------|-------------|
 | `websocket` | yes | WebSocket server for LAN/localhost inspection |
 | `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions |
+| `mcp` | no | `lumina-mcp` binary: MCP server for AI agents (launch, inspect, drive, screenshot) |
 
 ## Building
 

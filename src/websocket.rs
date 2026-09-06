@@ -25,10 +25,19 @@
 //! let mut devtools = DevToolsServer::new(9229);
 //! devtools.start_with_tracing().expect("failed to start devtools server");
 //!
-//! // In your render loop (one call per frame):
+//! // At the top of each frame, before layout — replay tool-driven input:
+//! for input in devtools.drain_input(Some(&mut renderer)) {
+//!     match input {
+//!         InjectedInput::Window(event) => { /* your winit window_event handler */ }
+//!         InjectedInput::Text(event) => { renderer.dispatch_text_input(&mut view_tree, event); }
+//!     }
+//! }
+//!
+//! // After rendering (one call per frame):
 //! devtools.tick(&view_tree, Some(&mut renderer));
 //! ```
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,9 +50,12 @@ use tracing::{debug, error, info, info_span, warn};
 use tungstenite::Error as WsError;
 use tungstenite::{Message, WebSocket};
 
+use crate::input_replay::{self, InjectedInput};
 use crate::protocol::{
-    InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot, WireFrameCapture,
+    InspectorCommand, InspectorEvent, ProtocolMessage, SyntheticInput, WidgetSnapshot,
+    WireFrameCapture,
 };
+use base64::Engine;
 use lumina::layout::ViewTree;
 use lumina::tools::InspectorEvent as LuminaEvent;
 
@@ -101,6 +113,12 @@ pub struct DevToolsServer {
     /// Called from the WS thread when a command arrives, so an idle app
     /// can wake its event loop and drain the command queue.
     wake_hook: WakeHook,
+    /// Input received from tools, waiting for the app to replay it via
+    /// [`drain_input`](Self::drain_input).
+    pending_input: Mutex<VecDeque<(u64, SyntheticInput)>>,
+    /// Sequence numbers handed to the app since the last [`tick`](Self::tick);
+    /// acknowledged there, once the frame that dispatched them has rendered.
+    replayed_seqs: Mutex<Vec<u64>>,
 }
 
 impl DevToolsServer {
@@ -117,6 +135,8 @@ impl DevToolsServer {
             frame_capture_enabled: Arc::new(AtomicBool::new(false)),
             tracing_enabled: Arc::new(AtomicBool::new(false)),
             wake_hook: Arc::new(Mutex::new(None)),
+            pending_input: Mutex::new(VecDeque::new()),
+            replayed_seqs: Mutex::new(Vec::new()),
         }
     }
 
@@ -213,12 +233,15 @@ impl DevToolsServer {
     /// Per-frame update: broadcasts the widget tree and handles all commands.
     ///
     /// Call this once per frame after rendering. It:
-    /// 1. Broadcasts a snapshot of `view_tree` (including overlays) to clients
-    /// 2. Drains inbound commands and handles internal ones (frame capture,
-    ///    tracing toggles, debug overlay)
+    /// 1. Publishes a screenshot if the frame just rendered captured one
+    /// 2. Broadcasts a snapshot of `view_tree` (including overlays) to clients
+    /// 3. Drains inbound commands and handles internal ones (frame capture,
+    ///    tracing toggles, debug overlay, screenshot requests)
+    /// 4. Acknowledges input the app replayed this frame
     ///
-    /// The `renderer` is needed to apply debug overlay mode changes. Pass
-    /// `None` if you don't have a renderer reference available.
+    /// The `renderer` is needed for debug overlay changes, window queries,
+    /// and screenshots. Pass `None` if you don't have a renderer reference
+    /// available.
     ///
     /// # Example
     ///
@@ -226,9 +249,84 @@ impl DevToolsServer {
     /// // In RedrawRequested, after rendering:
     /// devtools.tick(&view_tree, Some(&mut renderer));
     /// ```
-    pub fn tick(&self, view_tree: &ViewTree, renderer: Option<&mut lumina::Renderer>) {
+    pub fn tick(&self, view_tree: &ViewTree, mut renderer: Option<&mut lumina::Renderer>) {
+        self.publish_screenshot(renderer.as_deref_mut());
         self.broadcast_snapshot(view_tree);
         self.handle_commands(renderer);
+        self.ack_replayed_input();
+    }
+
+    /// Returns input tools have asked the app to replay, ready to dispatch.
+    ///
+    /// Call this at the top of each frame, before layout, and dispatch
+    /// every event: [`InjectedInput::Window`] through the same
+    /// `window_event` handler that receives real winit events,
+    /// [`InjectedInput::Text`] through `Renderer::dispatch_text_input`.
+    /// Pending commands are handled first so input that just arrived is
+    /// replayed in this frame rather than the next; each replayed request
+    /// is acknowledged to the tool by the following [`tick`](Self::tick).
+    ///
+    /// The renderer supplies the scale factor that converts the wire's
+    /// logical positions into winit's physical pixels; without one,
+    /// positions are taken as physical.
+    pub fn drain_input(&self, mut renderer: Option<&mut lumina::Renderer>) -> Vec<InjectedInput> {
+        self.handle_commands(renderer.as_deref_mut());
+        let scale_factor = renderer
+            .as_deref()
+            .map(|r| f64::from(r.scale_factor()))
+            .unwrap_or(1.0);
+
+        let queued: Vec<_> = self.pending_input.lock().unwrap().drain(..).collect();
+        let mut events = Vec::new();
+        for (seq, input) in queued {
+            match input_replay::expand(&input, scale_factor) {
+                Ok(expanded) => {
+                    events.extend(expanded);
+                    self.replayed_seqs.lock().unwrap().push(seq);
+                }
+                Err(reason) => self.send_message(&ProtocolMessage::InputAck {
+                    seq,
+                    error: Some(reason),
+                }),
+            }
+        }
+        events
+    }
+
+    /// Sends a frame captured by the renderer since the last call, if any.
+    fn publish_screenshot(&self, renderer: Option<&mut lumina::Renderer>) {
+        let Some(result) = renderer.and_then(|r| r.take_screenshot()) else {
+            return;
+        };
+        let message = match result.and_then(|shot| shot.to_png().map(|png| (shot, png))) {
+            Ok((shot, png)) => ProtocolMessage::Screenshot {
+                width: shot.width,
+                height: shot.height,
+                png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+            },
+            Err(e) => ProtocolMessage::ScreenshotFailed {
+                reason: e.to_string(),
+            },
+        };
+        self.send_message(&message);
+    }
+
+    fn ack_replayed_input(&self) {
+        let seqs: Vec<u64> = self.replayed_seqs.lock().unwrap().drain(..).collect();
+        for seq in seqs {
+            self.send_message(&ProtocolMessage::InputAck { seq, error: None });
+        }
+    }
+
+    /// Serializes and queues one message for every connected client.
+    fn send_message(&self, message: &ProtocolMessage) {
+        let Some(tx) = &self.outbound_tx else { return };
+        match serde_json::to_string(message) {
+            Ok(json) => {
+                let _ = tx.send(json);
+            }
+            Err(e) => warn!("Failed to serialize devtools message: {}", e),
+        }
     }
 
     /// Drains and handles all pending commands internally.
@@ -281,16 +379,13 @@ impl DevToolsServer {
                 if let Some(r) = renderer
                     && let Some(info) = r.window_content_origin()
                 {
-                    let msg = ProtocolMessage::WindowInfo {
+                    self.send_message(&ProtocolMessage::WindowInfo {
                         content_x: info.0,
                         content_y: info.1,
                         content_width: info.2,
                         content_height: info.3,
                         scale_factor: info.4,
-                    };
-                    if let (Some(tx), Ok(json)) = (&self.outbound_tx, serde_json::to_string(&msg)) {
-                        let _ = tx.send(json);
-                    }
+                    });
                 }
             }
             InspectorCommand::Resize { width, height } => {
@@ -300,6 +395,15 @@ impl DevToolsServer {
                     warn!("Resize request rejected: {width}x{height}");
                 }
             }
+            InspectorCommand::InjectInput { seq, input } => {
+                self.pending_input.lock().unwrap().push_back((seq, input));
+            }
+            InspectorCommand::CaptureScreenshot => match renderer {
+                Some(r) => r.request_screenshot(),
+                None => self.send_message(&ProtocolMessage::ScreenshotFailed {
+                    reason: "app gave the devtools server no renderer".into(),
+                }),
+            },
             _ => {} // RequestSnapshot, Highlight, Select, etc.
         }
     }
@@ -658,5 +762,52 @@ fn read_client_messages(
     // Wake the app's event loop so an idle app drains the queue promptly.
     if received_command && let Some(hook) = wake_hook.lock().unwrap().as_ref() {
         hook();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inject(server: &DevToolsServer, seq: u64, input: SyntheticInput) {
+        server.handle_command(InspectorCommand::InjectInput { seq, input }, &mut None);
+    }
+
+    #[test]
+    fn drain_input_expands_queued_input_in_order_and_records_acks() {
+        let server = DevToolsServer::new(0);
+        inject(&server, 1, SyntheticInput::PointerMove { x: 1.0, y: 2.0 });
+        inject(&server, 2, SyntheticInput::Text { text: "ab".into() });
+
+        let events = server.drain_input(None);
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], InjectedInput::Window(_)));
+        assert!(matches!(events[1], InjectedInput::Text(_)));
+        assert!(matches!(events[2], InjectedInput::Text(_)));
+        assert_eq!(*server.replayed_seqs.lock().unwrap(), vec![1, 2]);
+        assert!(server.pending_input.lock().unwrap().is_empty());
+
+        server.ack_replayed_input();
+        assert!(server.replayed_seqs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drain_input_rejects_bad_input_without_acking_it_as_replayed() {
+        let server = DevToolsServer::new(0);
+        inject(
+            &server,
+            9,
+            SyntheticInput::KeyPress {
+                key: "no-such-key".into(),
+            },
+        );
+        assert!(server.drain_input(None).is_empty());
+        assert!(server.replayed_seqs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drain_input_is_empty_when_nothing_was_injected() {
+        let server = DevToolsServer::new(0);
+        assert!(server.drain_input(None).is_empty());
     }
 }

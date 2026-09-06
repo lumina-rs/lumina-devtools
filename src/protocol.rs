@@ -135,6 +135,46 @@ pub enum InspectorEvent {
     DebugOverlayChanged { mode: String },
 }
 
+/// Input replayed into the app as if the user had produced it.
+///
+/// Positions are logical pixels relative to the window's content area — the
+/// same space as [`WidgetSnapshot::bounds`] — so a tool never needs to know
+/// where the window sits on screen. That is what makes driving an app
+/// possible on Wayland, which does not expose window positions to clients.
+///
+/// Pointer input is replayed as winit window events and takes the app's
+/// real input path. Keyboard input enters at Lumina's key-event level
+/// because winit key events cannot be constructed outside winit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "input")]
+pub enum SyntheticInput {
+    /// Move the pointer to a position.
+    PointerMove { x: f32, y: f32 },
+    /// Move the pointer to a position and press a button
+    /// (0 = left, 1 = right, 2 = middle, 3 = back, 4 = forward).
+    PointerDown { x: f32, y: f32, button: u8 },
+    /// Move the pointer to a position and release a button.
+    PointerUp { x: f32, y: f32, button: u8 },
+    /// Move, press, and release: a full click at a position.
+    Click { x: f32, y: f32, button: u8 },
+    /// Turn the mouse wheel by whole lines, in winit's `LineDelta`
+    /// convention: positive `lines_y` scrolls up, positive `lines_x` scrolls
+    /// left. When a position is given the pointer moves there first;
+    /// otherwise the wheel turns wherever the pointer last was.
+    Scroll {
+        x: Option<f32>,
+        y: Option<f32>,
+        lines_x: f32,
+        lines_y: f32,
+    },
+    /// Press and release one key by name: `enter`, `tab`, `escape`, `space`,
+    /// `backspace`, `delete`, arrows, `home`/`end`/`pageup`/`pagedown`,
+    /// `f1`–`f12`, or a single character.
+    KeyPress { key: String },
+    /// Type a string, one character event per character.
+    Text { text: String },
+}
+
 /// Commands sent from tools to the inspected app.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method")]
@@ -177,6 +217,13 @@ pub enum InspectorCommand {
         /// Target content height in logical pixels.
         height: f32,
     },
+    /// Replay input into the app. The app answers with
+    /// [`ProtocolMessage::InputAck`] carrying the same `seq` once the input
+    /// has been dispatched and a frame rendered.
+    InjectInput { seq: u64, input: SyntheticInput },
+    /// Capture the window's next presented frame. The app answers with
+    /// [`ProtocolMessage::Screenshot`] or [`ProtocolMessage::ScreenshotFailed`].
+    CaptureScreenshot,
 }
 
 /// Top-level protocol message wrapper.
@@ -228,6 +275,26 @@ pub enum ProtocolMessage {
         fields: HashMap<String, serde_json::Value>,
         timestamp_us: u64,
     },
+    /// Injected input was dispatched (and a frame rendered), or rejected.
+    InputAck {
+        /// The `seq` of the [`InspectorCommand::InjectInput`] this answers.
+        seq: u64,
+        /// Why the input could not be replayed, e.g. an unknown key name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// A frame read back from the app's swapchain.
+    Screenshot {
+        /// Width in physical pixels.
+        width: u32,
+        /// Height in physical pixels.
+        height: u32,
+        /// The frame as a base64-encoded PNG.
+        png_base64: String,
+    },
+    /// The app could not read its frame back (no renderer, or the surface
+    /// does not support readback).
+    ScreenshotFailed { reason: String },
 }
 
 // =============================================================================
@@ -316,7 +383,9 @@ impl InspectorCommand {
             | Self::EnableTracing { .. }
             | Self::DisableTracing
             | Self::RequestWindowInfo
-            | Self::Resize { .. } => None,
+            | Self::Resize { .. }
+            | Self::InjectInput { .. }
+            | Self::CaptureScreenshot => None,
         }
     }
 }
@@ -519,11 +588,129 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
+            InspectorCommand::InjectInput {
+                seq: 1,
+                input: SyntheticInput::Click {
+                    x: 1.0,
+                    y: 2.0,
+                    button: 0,
+                },
+            },
+            InspectorCommand::CaptureScreenshot,
         ];
 
         for cmd in commands {
             assert!(cmd.into_lumina_command().is_none());
         }
+    }
+
+    #[test]
+    fn inject_input_wire_format() {
+        let cmd = ProtocolMessage::Command(InspectorCommand::InjectInput {
+            seq: 7,
+            input: SyntheticInput::Scroll {
+                x: Some(10.0),
+                y: None,
+                lines_x: 0.0,
+                lines_y: -3.0,
+            },
+        });
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Command","method":"InjectInput","seq":7,"input":{"input":"Scroll","x":10.0,"y":null,"lines_x":0.0,"lines_y":-3.0}}"#
+        );
+        let back: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ProtocolMessage::Command(InspectorCommand::InjectInput { seq: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn synthetic_input_round_trips_every_variant() {
+        let inputs = vec![
+            SyntheticInput::PointerMove { x: 1.0, y: 2.0 },
+            SyntheticInput::PointerDown {
+                x: 1.0,
+                y: 2.0,
+                button: 1,
+            },
+            SyntheticInput::PointerUp {
+                x: 1.0,
+                y: 2.0,
+                button: 1,
+            },
+            SyntheticInput::Click {
+                x: 3.0,
+                y: 4.0,
+                button: 0,
+            },
+            SyntheticInput::Scroll {
+                x: None,
+                y: None,
+                lines_x: 1.0,
+                lines_y: 0.0,
+            },
+            SyntheticInput::KeyPress {
+                key: "enter".into(),
+            },
+            SyntheticInput::Text {
+                text: "hello".into(),
+            },
+        ];
+        for input in inputs {
+            let json = serde_json::to_string(&input).unwrap();
+            let back: SyntheticInput = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, input);
+        }
+    }
+
+    #[test]
+    fn input_ack_omits_absent_error() {
+        let ok = ProtocolMessage::InputAck {
+            seq: 3,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            r#"{"type":"InputAck","seq":3}"#
+        );
+        let rejected = ProtocolMessage::InputAck {
+            seq: 4,
+            error: Some("unrecognized key".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&rejected).unwrap(),
+            r#"{"type":"InputAck","seq":4,"error":"unrecognized key"}"#
+        );
+    }
+
+    #[test]
+    fn screenshot_messages_wire_format() {
+        let shot = ProtocolMessage::Screenshot {
+            width: 2,
+            height: 1,
+            png_base64: "AAAA".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&shot).unwrap(),
+            r#"{"type":"Screenshot","width":2,"height":1,"png_base64":"AAAA"}"#
+        );
+        let failed = ProtocolMessage::ScreenshotFailed {
+            reason: "no COPY_SRC".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"type":"ScreenshotFailed","reason":"no COPY_SRC"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ProtocolMessage::Command(
+                InspectorCommand::CaptureScreenshot
+            ))
+            .unwrap(),
+            r#"{"type":"Command","method":"CaptureScreenshot"}"#
+        );
     }
 
     #[test]

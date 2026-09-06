@@ -38,14 +38,17 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 ### Module Responsibilities
 
 - **`protocol`** — Transport-agnostic JSON message types. No I/O, no threads, just serde types. This is the contract between apps and tools.
-- **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`.
+- **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`. Also queues input injected by tools; the app replays it via `DevToolsServer::drain_input` and acknowledges it on the next `tick`.
+- **`input_replay`** — Expands `SyntheticInput` (window-content coordinates) into winit `WindowEvent`s for pointer/wheel input and Lumina `TextInputEvent`s for keys (winit key events cannot be constructed outside winit).
+- **`mcp`** — The `lumina-mcp` binary. Drives the app purely over the protocol: no OS-level input automation, no window positions. Window screenshots come from the app's own swapchain readback (`Renderer::request_screenshot`); full-screen screenshots ask the XDG portal first, then `spectacle`, `gnome-screenshot`, `grim`, `import`. This is what keeps it working on Wayland, where window positions do not exist and XTest injection is compositor-dependent.
 - **`wasm_bridge`** — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions inspecting canvas-rendered Lumina apps. Only compiled on `wasm32` targets.
 
 ### Key Types
 
 - `WidgetSnapshot` — recursive tree node: id, type_name, display_label, bounds, padding, margin, children
 - `InspectorEvent` — push diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
-- `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`
+- `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`
+- `SyntheticInput` — the input an `InjectInput` carries: pointer move/down/up/click, wheel scroll, key press, text
 - `ProtocolMessage` — tagged union wrapping commands, snapshots, and events for the wire
 
 ### Relationship to Sibling Crates
@@ -59,6 +62,8 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 - `lumina` — local path dependency (`../lumina`), provides inspector types and ViewTree
 - `serde` / `serde_json` — protocol serialization
 - `tungstenite` — WebSocket implementation (feature-gated on `websocket`)
+- `winit` — constructing replayed pointer events (feature-gated on `websocket`)
+- `ashpd` — XDG desktop portal client for full-screen capture on Linux (feature-gated on `mcp`)
 - `wasm-bindgen` — JS interop (feature-gated on `wasm-bridge`, wasm32 only)
 - `log` — logging
 
