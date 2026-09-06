@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
 
     tracing::info!("Starting Lumina MCP server");
 
-    let server = lumina_devtools::mcp::LuminaMcpServer::new()?;
+    let server = lumina_devtools::mcp::LuminaMcpServer::new();
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
 

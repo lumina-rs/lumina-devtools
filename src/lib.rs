@@ -37,6 +37,8 @@ pub mod protocol;
 pub mod tracing_forwarder;
 
 #[cfg(feature = "websocket")]
+pub mod input_replay;
+#[cfg(feature = "websocket")]
 pub mod websocket;
 
 #[cfg(feature = "wasm-bridge")]
@@ -47,10 +49,13 @@ pub mod mcp;
 
 // Re-export protocol types at crate root for convenience
 pub use protocol::{
-    InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot, WireFrameCapture,
+    InspectorCommand, InspectorEvent, ProtocolMessage, SyntheticInput, WidgetSnapshot,
+    WireFrameCapture,
 };
 pub use tracing_forwarder::TracingForwarder;
 
 // Re-export the primary WebSocket server API
+#[cfg(feature = "websocket")]
+pub use input_replay::InjectedInput;
 #[cfg(feature = "websocket")]
 pub use websocket::{DevToolsError, DevToolsServer};

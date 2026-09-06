@@ -13,9 +13,9 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use super::app_launcher::AppLauncher;
-use super::input::InputDriver;
-use super::screenshot;
+use super::screenshot::{self, WindowRegion};
 use super::ws_client::{self, DevToolsClient};
+use crate::protocol::SyntheticInput;
 
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:9229";
 
@@ -50,9 +50,10 @@ pub struct ClickParams {
     pub element_id: Option<u64>,
     /// Element label to search for.
     pub label: Option<String>,
-    /// Screen X coordinate.
+    /// X in logical pixels from the left of the window content area (the
+    /// same space as `list_elements` bounds).
     pub x: Option<f32>,
-    /// Screen Y coordinate.
+    /// Y in logical pixels from the top of the window content area.
     pub y: Option<f32>,
 }
 
@@ -62,9 +63,9 @@ pub struct HoverParams {
     pub element_id: Option<u64>,
     /// Element label to search for.
     pub label: Option<String>,
-    /// Screen X coordinate.
+    /// X in logical pixels from the left of the window content area.
     pub x: Option<f32>,
-    /// Screen Y coordinate.
+    /// Y in logical pixels from the top of the window content area.
     pub y: Option<f32>,
 }
 
@@ -82,10 +83,18 @@ pub struct PressKeyParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScrollParams {
-    /// Horizontal scroll amount (positive = right).
+    /// Horizontal wheel lines (positive = left, winit's convention).
     pub dx: Option<i32>,
-    /// Vertical scroll amount (positive = up).
+    /// Vertical wheel lines (positive = up).
     pub dy: Option<i32>,
+    /// Element ID to scroll over (moves the pointer there first).
+    pub element_id: Option<u64>,
+    /// Element label to scroll over.
+    pub label: Option<String>,
+    /// X in logical pixels from the left of the window content area.
+    pub x: Option<f32>,
+    /// Y in logical pixels from the top of the window content area.
+    pub y: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -161,8 +170,15 @@ pub enum BatchAction {
     TypeText { text: String },
     /// Press a key.
     PressKey { key: String },
-    /// Scroll the mouse wheel.
-    Scroll { dx: Option<i32>, dy: Option<i32> },
+    /// Scroll the mouse wheel, optionally over an element or position.
+    Scroll {
+        dx: Option<i32>,
+        dy: Option<i32>,
+        element_id: Option<u64>,
+        label: Option<String>,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
     /// Take a screenshot (window only, no full_screen option).
     Screenshot {
         max_width: Option<u32>,
@@ -208,27 +224,25 @@ fn batch_action_name(action: &BatchAction) -> &'static str {
 #[derive(Clone)]
 pub struct LuminaMcpServer {
     ws_client: Arc<Mutex<Option<DevToolsClient>>>,
-    input: Arc<InputDriver>,
     launcher: Arc<Mutex<AppLauncher>>,
     ws_url: Arc<Mutex<String>>,
-    /// Cached window content origin (screen coords). Cleared on each launch.
-    window_origin: Arc<Mutex<Option<(i32, i32)>>>,
     tool_router: ToolRouter<Self>,
 }
 
-impl LuminaMcpServer {
-    pub fn new() -> Result<Self, anyhow::Error> {
-        let input = InputDriver::new()
-            .map_err(|e| anyhow::anyhow!("failed to create input driver: {e}"))?;
+impl Default for LuminaMcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        Ok(Self {
+impl LuminaMcpServer {
+    pub fn new() -> Self {
+        Self {
             ws_client: Arc::new(Mutex::new(None)),
-            input: Arc::new(input),
             launcher: Arc::new(Mutex::new(AppLauncher::new())),
             ws_url: Arc::new(Mutex::new(DEFAULT_WS_URL.to_string())),
-            window_origin: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
-        })
+        }
     }
 
     async fn ensure_connected(&self) -> Result<(), String> {
@@ -243,84 +257,122 @@ impl LuminaMcpServer {
         Ok(())
     }
 
-    /// Resolves element/label/raw coordinates to absolute screen coordinates.
-    ///
-    /// Widget bounds from the snapshot are content-relative (0,0 = top-left of
-    /// the Lumina content area). We add the window's content origin on screen
-    /// so click/hover land in the right place.
-    async fn resolve_coords(
+    /// Resolves an element, label, or explicit position to a point in the
+    /// window's content area, in logical pixels — the space `list_elements`
+    /// reports bounds in and the space injected input is delivered in. No
+    /// screen coordinates are involved, so this works on Wayland, which
+    /// never tells a client where its window is.
+    async fn resolve_point(
         &self,
         element_id: Option<u64>,
         label: Option<&str>,
         x: Option<f32>,
         y: Option<f32>,
-    ) -> Result<(i32, i32), String> {
-        // Get the content origin first (needs ws_client lock internally),
-        // so we don't deadlock when we later lock ws_client for the snapshot.
-        let (ox, oy) = self.content_origin().await;
+    ) -> Result<(f32, f32), String> {
+        self.resolve_optional_point(element_id, label, x, y)
+            .await?
+            .ok_or_else(|| "Provide element_id, label, or x/y coordinates".to_string())
+    }
 
-        if let Some(id) = element_id {
+    /// Like [`resolve_point`](Self::resolve_point), but `Ok(None)` when no
+    /// target was given at all.
+    async fn resolve_optional_point(
+        &self,
+        element_id: Option<u64>,
+        label: Option<&str>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> Result<Option<(f32, f32)>, String> {
+        if element_id.is_some() || label.is_some() {
             self.ensure_connected().await?;
             let client = self.ws_client.lock().await;
             let client = client.as_ref().ok_or("not connected")?;
             let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
-            let el = ws_client::find_element(&snapshot, id)
-                .ok_or_else(|| format!("Element {id} not found"))?;
-            let (cx, cy) = ws_client::element_center(&el.bounds);
-            return Ok((cx as i32 + ox, cy as i32 + oy));
-        }
-
-        if let Some(lbl) = label {
-            self.ensure_connected().await?;
-            let client = self.ws_client.lock().await;
-            let client = client.as_ref().ok_or("not connected")?;
-            let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
-            let el = ws_client::find_element_by_label(&snapshot, lbl)
-                .ok_or_else(|| format!("No element matching \"{lbl}\""))?;
-            let (cx, cy) = ws_client::element_center(&el.bounds);
-            return Ok((cx as i32 + ox, cy as i32 + oy));
+            let el = match (element_id, label) {
+                (Some(id), _) => ws_client::find_element(&snapshot, id)
+                    .ok_or_else(|| format!("Element {id} not found"))?,
+                (None, Some(lbl)) => ws_client::find_element_by_label(&snapshot, lbl)
+                    .ok_or_else(|| format!("No element matching \"{lbl}\""))?,
+                (None, None) => unreachable!("guarded above"),
+            };
+            return Ok(Some(ws_client::element_center(&el.bounds)));
         }
 
         match (x, y) {
-            (Some(x), Some(y)) => Ok((x as i32 + ox, y as i32 + oy)),
-            _ => Err("Provide element_id, label, or x/y coordinates".into()),
+            (Some(x), Some(y)) => Ok(Some((x, y))),
+            (None, None) => Ok(None),
+            _ => Err("Provide both x and y".into()),
         }
     }
 
-    /// Returns the screen coordinates of the app window's content origin
-    /// (top-left of the content area, below the title bar).
-    ///
-    /// Queries the running app via the devtools protocol. The app uses
-    /// `winit::Window::inner_position()` which returns exact screen
-    /// coordinates — no title bar guessing, fully cross-platform.
-    async fn content_origin(&self) -> (i32, i32) {
-        let cached = self.window_origin.lock().await;
-        if let Some(origin) = *cached {
-            return origin;
-        }
-        drop(cached);
-
+    /// Replays input into the app and waits for the frame that dispatched it.
+    async fn inject(&self, input: SyntheticInput) -> Result<(), String> {
+        self.ensure_connected().await?;
         let client = self.ws_client.lock().await;
-        let origin = if let Some(client) = client.as_ref() {
-            match client.get_window_info().await {
-                Ok(info) => {
-                    // inner_position() returns physical pixels; enigo and
-                    // Lumina layout use logical points. Convert by dividing
-                    // by the scale factor.
-                    let scale = info.scale_factor;
-                    (
-                        (info.content_x as f64 / scale).round() as i32,
-                        (info.content_y as f64 / scale).round() as i32,
-                    )
-                }
-                Err(_) => (0, 0),
+        let client = client.as_ref().ok_or("not connected")?;
+        client.inject_input(input).await.map_err(|e| e.to_string())
+    }
+
+    /// Captures the app window as PNG.
+    ///
+    /// The app reads its own frame back first — exact window content on
+    /// every platform. If it cannot (a surface without readback), the OS
+    /// captures the screen instead: cropped to the window when the app can
+    /// report its position (X11, macOS), the full screen otherwise.
+    async fn capture_window_png(&self) -> Result<Vec<u8>, String> {
+        self.ensure_connected().await?;
+        let mut failures = Vec::new();
+        let region = {
+            let guard = self.ws_client.lock().await;
+            let client = guard.as_ref().ok_or("not connected")?;
+            match client.capture_screenshot().await {
+                Ok(png) => return Ok(png),
+                Err(e) => failures.push(format!("app frame readback: {e}")),
             }
-        } else {
-            (0, 0)
+            client
+                .get_window_info()
+                .await
+                .ok()
+                .map(|info| WindowRegion {
+                    x: info.content_x,
+                    y: info.content_y,
+                    width: info.content_width,
+                    height: info.content_height,
+                    scale_factor: info.scale_factor,
+                })
         };
 
-        *self.window_origin.lock().await = Some(origin);
-        origin
+        let os_capture = match region {
+            Some(region) => screenshot::capture_window_region(region).await,
+            None => screenshot::capture_screen().await,
+        };
+        os_capture.map_err(|e| {
+            failures.push(format!("OS capture: {e}"));
+            failures.join("; ")
+        })
+    }
+
+    /// Encodes a captured PNG for the agent — downscaled and JPEG by default —
+    /// returning the base64 payload and its MIME type.
+    fn encode_for_agent(
+        png: Vec<u8>,
+        max_width: Option<u32>,
+        quality: Option<u8>,
+        format: Option<&str>,
+    ) -> Result<(String, &'static str), String> {
+        let max_width = match max_width {
+            Some(0) => None,
+            Some(w) => Some(w),
+            None => Some(800),
+        };
+        let quality = match format {
+            Some("png") => None,
+            _ => Some(quality.unwrap_or(75)),
+        };
+        let processed = screenshot::process_image(png, max_width, quality)
+            .map_err(|e| format!("image processing failed: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
+        Ok((b64, processed.mime_type))
     }
 
     async fn execute_batch_step(&self, action: &BatchAction) -> BatchStepResult {
@@ -330,14 +382,8 @@ impl LuminaMcpServer {
                 label,
                 x,
                 y,
-            } => match self
-                .resolve_coords(*element_id, label.as_deref(), *x, *y)
-                .await
-            {
-                Ok((sx, sy)) => match self.input.click(sx, sy) {
-                    Ok(()) => BatchStepResult::Text(format!("clicked at ({sx}, {sy})")),
-                    Err(e) => BatchStepResult::Error(format!("click failed: {e}")),
-                },
+            } => match self.click_at(*element_id, label.as_deref(), *x, *y).await {
+                Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
@@ -346,102 +392,49 @@ impl LuminaMcpServer {
                 label,
                 x,
                 y,
-            } => match self
-                .resolve_coords(*element_id, label.as_deref(), *x, *y)
-                .await
-            {
-                Ok((sx, sy)) => {
-                    if let Err(e) = self.input.move_to(sx, sy) {
-                        return BatchStepResult::Error(format!("move failed: {e}"));
-                    }
-                    if let Some(id) = element_id {
-                        let client = self.ws_client.lock().await;
-                        if let Some(c) = client.as_ref() {
-                            let _ = c.highlight(*id).await;
-                        }
-                    }
-                    BatchStepResult::Text(format!("moved to ({sx}, {sy})"))
-                }
+            } => match self.hover_at(*element_id, label.as_deref(), *x, *y).await {
+                Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::TypeText { text } => match self.input.type_text(text) {
-                Ok(()) => BatchStepResult::Text(format!("typed \"{text}\"")),
-                Err(e) => BatchStepResult::Error(format!("type failed: {e}")),
+            BatchAction::TypeText { text } => match self.type_string(text).await {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::PressKey { key } => match self.input.press_key(key) {
-                Ok(()) => BatchStepResult::Text(format!("pressed {key}")),
-                Err(e) => BatchStepResult::Error(format!("key press failed: {e}")),
+            BatchAction::PressKey { key } => match self.press(key).await {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::Scroll { dx, dy } => {
-                let dx = (*dx).unwrap_or(0);
-                let dy = (*dy).unwrap_or(0);
-                match self.input.scroll(dx, dy) {
-                    Ok(()) => BatchStepResult::Text(format!("scrolled dx={dx}, dy={dy}")),
-                    Err(e) => BatchStepResult::Error(format!("scroll failed: {e}")),
-                }
-            }
+            BatchAction::Scroll {
+                dx,
+                dy,
+                element_id,
+                label,
+                x,
+                y,
+            } => match self
+                .scroll_by(*dx, *dy, *element_id, label.as_deref(), *x, *y)
+                .await
+            {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
+            },
 
             BatchAction::Screenshot {
                 max_width,
                 quality,
                 format,
             } => {
-                let max_width = *max_width;
-                let quality = *quality;
-
-                // Always capture window region (no full_screen in batch).
-                let region = {
-                    let guard = self.ws_client.lock().await;
-                    let info = match guard.as_ref() {
-                        Some(c) => c.get_window_info().await.ok(),
-                        None => None,
-                    };
-                    drop(guard);
-                    info.map(|info| {
-                        let scale = info.scale_factor;
-                        (
-                            (info.content_x as f64 / scale).round() as i32,
-                            (info.content_y as f64 / scale).round() as i32,
-                            (info.content_width as f64 / scale).round() as i32,
-                            (info.content_height as f64 / scale).round() as i32,
-                        )
-                    })
+                // Always the window (no full_screen in batch).
+                let png = match self.capture_window_png().await {
+                    Ok(png) => png,
+                    Err(e) => return BatchStepResult::Error(format!("screenshot failed: {e}")),
                 };
-
-                let png_bytes = match region {
-                    Some((x, y, w, h)) => screenshot::capture_region(x, y, w, h).await,
-                    None => screenshot::capture_screenshot().await,
-                };
-
-                match png_bytes {
-                    Ok(raw_png) => {
-                        let mw = match max_width {
-                            Some(0) => None,
-                            Some(w) => Some(w),
-                            None => Some(800),
-                        };
-                        let q = match format.as_deref() {
-                            Some("png") => None,
-                            _ => Some(quality.unwrap_or(75)),
-                        };
-                        match screenshot::process_image(raw_png, mw, q) {
-                            Ok(processed) => {
-                                let b64 = base64::engine::general_purpose::STANDARD
-                                    .encode(&processed.bytes);
-                                BatchStepResult::Image {
-                                    base64: b64,
-                                    mime: processed.mime_type,
-                                }
-                            }
-                            Err(e) => {
-                                BatchStepResult::Error(format!("image processing failed: {e}"))
-                            }
-                        }
-                    }
-                    Err(e) => BatchStepResult::Error(format!("screenshot failed: {e}")),
+                match Self::encode_for_agent(png, *max_width, *quality, format.as_deref()) {
+                    Ok((base64, mime)) => BatchStepResult::Image { base64, mime },
+                    Err(e) => BatchStepResult::Error(e),
                 }
             }
 
@@ -499,6 +492,86 @@ impl LuminaMcpServer {
                 BatchStepResult::Text(format!("slept {capped}ms"))
             }
         }
+    }
+}
+
+impl LuminaMcpServer {
+    async fn click_at(
+        &self,
+        element_id: Option<u64>,
+        label: Option<&str>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> Result<String, String> {
+        let (x, y) = self.resolve_point(element_id, label, x, y).await?;
+        self.inject(SyntheticInput::Click { x, y, button: 0 })
+            .await
+            .map_err(|e| format!("click failed: {e}"))?;
+        Ok(format!("clicked at ({x:.0}, {y:.0})"))
+    }
+
+    async fn hover_at(
+        &self,
+        element_id: Option<u64>,
+        label: Option<&str>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> Result<String, String> {
+        let (x, y) = self.resolve_point(element_id, label, x, y).await?;
+        self.inject(SyntheticInput::PointerMove { x, y })
+            .await
+            .map_err(|e| format!("move failed: {e}"))?;
+        if let Some(id) = element_id {
+            let client = self.ws_client.lock().await;
+            if let Some(c) = client.as_ref() {
+                let _ = c.highlight(id).await;
+            }
+        }
+        Ok(format!("moved to ({x:.0}, {y:.0})"))
+    }
+
+    async fn type_string(&self, text: &str) -> Result<String, String> {
+        self.inject(SyntheticInput::Text {
+            text: text.to_string(),
+        })
+        .await
+        .map_err(|e| format!("type failed: {e}"))?;
+        Ok(format!("typed \"{text}\""))
+    }
+
+    async fn press(&self, key: &str) -> Result<String, String> {
+        self.inject(SyntheticInput::KeyPress {
+            key: key.to_string(),
+        })
+        .await
+        .map_err(|e| format!("key press failed: {e}"))?;
+        Ok(format!("pressed {key}"))
+    }
+
+    async fn scroll_by(
+        &self,
+        dx: Option<i32>,
+        dy: Option<i32>,
+        element_id: Option<u64>,
+        label: Option<&str>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> Result<String, String> {
+        let dx = dx.unwrap_or(0);
+        let dy = dy.unwrap_or(0);
+        let at = self.resolve_optional_point(element_id, label, x, y).await?;
+        self.inject(SyntheticInput::Scroll {
+            x: at.map(|p| p.0),
+            y: at.map(|p| p.1),
+            lines_x: dx as f32,
+            lines_y: dy as f32,
+        })
+        .await
+        .map_err(|e| format!("scroll failed: {e}"))?;
+        Ok(match at {
+            Some((x, y)) => format!("scrolled dx={dx}, dy={dy} at ({x:.0}, {y:.0})"),
+            None => format!("scrolled dx={dx}, dy={dy}"),
+        })
     }
 }
 
@@ -563,6 +636,16 @@ fn abbreviate_type(type_name: &str) -> &str {
         "RadioButton" => "Radio",
         "StaticText" => "Text",
         other => other,
+    }
+}
+
+/// Tool replies read as sentences; the shared helpers speak in lowercase so
+/// batch steps can splice them after an arrow.
+fn capitalize(msg: &str) -> String {
+    let mut chars = msg.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -769,9 +852,6 @@ impl LuminaMcpServer {
             let _ = launcher.kill().await;
             *self.ws_client.lock().await = None;
         }
-        // Clear cached window position for the new app
-        *self.window_origin.lock().await = None;
-
         if let Err(e) = launcher
             .launch(
                 params.example.as_deref(),
@@ -816,10 +896,12 @@ impl LuminaMcpServer {
         }
     }
 
-    #[tool(description = "Click on a UI element by element_id, label, or x/y coordinates")]
+    #[tool(
+        description = "Click on a UI element by element_id, label, or x/y (logical pixels in the window content area, as reported by list_elements). Returns after the app has dispatched the click and rendered a frame."
+    )]
     async fn click(&self, Parameters(params): Parameters<ClickParams>) -> String {
         match self
-            .resolve_coords(
+            .click_at(
                 params.element_id,
                 params.label.as_deref(),
                 params.x,
@@ -827,20 +909,17 @@ impl LuminaMcpServer {
             )
             .await
         {
-            Ok((x, y)) => match self.input.click(x, y) {
-                Ok(()) => format!("Clicked at ({x}, {y})"),
-                Err(e) => format!("Click failed: {e}"),
-            },
-            Err(e) => e,
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
         }
     }
 
     #[tool(
-        description = "Move mouse to hover over a UI element by element_id, label, or x/y coordinates"
+        description = "Move the pointer over a UI element by element_id, label, or x/y (logical pixels in the window content area)"
     )]
     async fn hover(&self, Parameters(params): Parameters<HoverParams>) -> String {
         match self
-            .resolve_coords(
+            .hover_at(
                 params.element_id,
                 params.label.as_deref(),
                 params.x,
@@ -848,111 +927,76 @@ impl LuminaMcpServer {
             )
             .await
         {
-            Ok((x, y)) => {
-                if let Err(e) = self.input.move_to(x, y) {
-                    return format!("Move failed: {e}");
-                }
-                if let (Some(id), Some(client)) = (params.element_id, &*self.ws_client.lock().await)
-                {
-                    let _ = client.highlight(id).await;
-                }
-                format!("Mouse moved to ({x}, {y})")
-            }
-            Err(e) => e,
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
         }
     }
 
-    #[tool(description = "Type a text string using simulated keyboard input")]
+    #[tool(description = "Type a text string into the focused element")]
     async fn type_text(&self, Parameters(params): Parameters<TypeTextParams>) -> String {
-        match self.input.type_text(&params.text) {
-            Ok(()) => format!("Typed: \"{}\"", params.text),
-            Err(e) => format!("Type failed: {e}"),
+        match self.type_string(&params.text).await {
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
         }
     }
 
     #[tool(
-        description = "Press a key: enter, tab, escape, space, arrows, f1-f12, or single character"
+        description = "Press a key: enter, tab, escape, space, backspace, delete, arrows, home/end/pageup/pagedown, f1-f12, or a single character"
     )]
     async fn press_key(&self, Parameters(params): Parameters<PressKeyParams>) -> String {
-        match self.input.press_key(&params.key) {
-            Ok(()) => format!("Pressed: {}", params.key),
-            Err(e) => format!("Key press failed: {e}"),
-        }
-    }
-
-    #[tool(description = "Scroll the mouse wheel. Positive dy = up, positive dx = right")]
-    async fn scroll(&self, Parameters(params): Parameters<ScrollParams>) -> String {
-        let dx = params.dx.unwrap_or(0);
-        let dy = params.dy.unwrap_or(0);
-        match self.input.scroll(dx, dy) {
-            Ok(()) => format!("Scrolled dx={dx}, dy={dy}"),
-            Err(e) => format!("Scroll failed: {e}"),
+        match self.press(&params.key).await {
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
         }
     }
 
     #[tool(
-        description = "Capture a screenshot and return it as an image. By default captures just the app window, downscaled to 800px wide, as JPEG quality 75. Use full_screen=true to capture the entire display. Set max_width=0 to disable downscaling. Set format=\"png\" for lossless output."
+        description = "Turn the mouse wheel by whole lines. Positive dy = up, positive dx = left. Give element_id, label, or x/y to scroll over a specific spot; otherwise the wheel turns wherever the pointer last was."
+    )]
+    async fn scroll(&self, Parameters(params): Parameters<ScrollParams>) -> String {
+        match self
+            .scroll_by(
+                params.dx,
+                params.dy,
+                params.element_id,
+                params.label.as_deref(),
+                params.x,
+                params.y,
+            )
+            .await
+        {
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
+        }
+    }
+
+    #[tool(
+        description = "Capture a screenshot and return it as an image. By default captures the app window (read back from the app's own frame, so it works on any display server), downscaled to 800px wide, as JPEG quality 75. Use full_screen=true to capture the entire display through the OS. Set max_width=0 to disable downscaling. Set format=\"png\" for lossless output."
     )]
     async fn screenshot(
         &self,
         Parameters(params): Parameters<ScreenshotParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let full_screen = params.full_screen.unwrap_or(false);
-
-        // Resolve the window region (if connected) before capturing.
-        let region = if full_screen {
-            None
+        let png = if params.full_screen.unwrap_or(false) {
+            screenshot::capture_screen()
+                .await
+                .map_err(|e| e.to_string())
         } else {
-            let guard = self.ws_client.lock().await;
-            let info = match guard.as_ref() {
-                Some(c) => c.get_window_info().await.ok(),
-                None => None,
-            };
-            drop(guard);
-            info.map(|info| {
-                let scale = info.scale_factor;
-                (
-                    (info.content_x as f64 / scale).round() as i32,
-                    (info.content_y as f64 / scale).round() as i32,
-                    (info.content_width as f64 / scale).round() as i32,
-                    (info.content_height as f64 / scale).round() as i32,
-                )
-            })
+            self.capture_window_png().await
         };
 
-        let png_bytes = match region {
-            Some((x, y, w, h)) => screenshot::capture_region(x, y, w, h).await,
-            None => screenshot::capture_screenshot().await,
-        };
-
-        match png_bytes {
-            Ok(raw_png) => {
-                let max_width = match params.max_width {
-                    Some(0) => None,
-                    Some(w) => Some(w),
-                    None => Some(800),
-                };
-                let (quality, mime_override) = match params.format.as_deref() {
-                    Some("png") => (None, None),
-                    _ => (Some(params.quality.unwrap_or(75)), None),
-                };
-
-                match screenshot::process_image(raw_png, max_width, quality) {
-                    Ok(processed) => {
-                        let mime = mime_override.unwrap_or(processed.mime_type);
-                        let b64 =
-                            base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
-                        Ok(CallToolResult::success(vec![Content::image(b64, mime)]))
-                    }
-                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Image processing failed: {e}"
-                    ))])),
-                }
-            }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
-                "Screenshot failed: {e}"
-            ))])),
-        }
+        let result = png.and_then(|png| {
+            Self::encode_for_agent(
+                png,
+                params.max_width,
+                params.quality,
+                params.format.as_deref(),
+            )
+        });
+        Ok(match result {
+            Ok((base64, mime)) => CallToolResult::success(vec![Content::image(base64, mime)]),
+            Err(e) => CallToolResult::error(vec![Content::text(format!("Screenshot failed: {e}"))]),
+        })
     }
 
     #[tool(
@@ -1151,10 +1195,6 @@ impl LuminaMcpServer {
             }
         };
 
-        // The window may have moved or changed size — drop the cached
-        // content origin so click/hover re-query it.
-        *self.window_origin.lock().await = None;
-
         match outcome {
             Ok((lw, lh, at_target)) if at_target => {
                 format!("Resized to {lw:.0}x{lh:.0} logical px")
@@ -1328,12 +1368,48 @@ mod tests {
         let json = r#"{"action": "scroll", "dy": -3}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
         match action {
-            BatchAction::Scroll { dx, dy } => {
+            BatchAction::Scroll {
+                dx,
+                dy,
+                element_id,
+                label,
+                x,
+                y,
+            } => {
                 assert_eq!(dx, None);
                 assert_eq!(dy, Some(-3));
+                assert_eq!((element_id, label, x, y), (None, None, None, None));
             }
             _ => panic!("expected Scroll"),
         }
+    }
+
+    #[test]
+    fn deserialize_scroll_over_element() {
+        let json = r#"{"action": "scroll", "dy": 2, "label": "List"}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::Scroll {
+                dy: Some(2),
+                label: Some(ref l),
+                ..
+            } if l == "List"
+        ));
+    }
+
+    #[test]
+    fn deserialize_scroll_params_accept_a_position() {
+        let json = r#"{"dy": 1, "x": 10.0, "y": 20.0}"#;
+        let params: ScrollParams = serde_json::from_str(json).unwrap();
+        assert_eq!((params.x, params.y), (Some(10.0), Some(20.0)));
+    }
+
+    #[test]
+    fn capitalize_first_character_only() {
+        assert_eq!(capitalize("clicked at (1, 2)"), "Clicked at (1, 2)");
+        assert_eq!(capitalize(""), "");
+        assert_eq!(capitalize("Élan"), "Élan");
     }
 
     #[test]
@@ -1538,7 +1614,17 @@ mod tests {
                 "type_text",
             ),
             (BatchAction::PressKey { key: String::new() }, "press_key"),
-            (BatchAction::Scroll { dx: None, dy: None }, "scroll"),
+            (
+                BatchAction::Scroll {
+                    dx: None,
+                    dy: None,
+                    element_id: None,
+                    label: None,
+                    x: None,
+                    y: None,
+                },
+                "scroll",
+            ),
             (
                 BatchAction::Screenshot {
                     max_width: None,

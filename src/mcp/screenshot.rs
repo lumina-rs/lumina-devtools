@@ -1,10 +1,18 @@
-//! Platform-specific screenshot capture.
+//! Screen capture through the operating system.
 //!
-//! Captures a screenshot to a temporary file and returns image bytes.
-//! Uses native tools: `screencapture` on macOS, `grim`/`import` on Linux.
+//! The MCP server's window screenshots come from the app itself (it reads
+//! its own frame back over the protocol), so this module only covers what
+//! an app cannot see: the full display, and the fallback of cropping an OS
+//! capture to the window when the app cannot read its frame back.
 //!
-//! The [`process_image`] function handles optional downscaling and JPEG
-//! conversion to keep image payloads small for LLM context windows.
+//! On Linux the XDG desktop portal is asked first — the one capture path
+//! every Wayland compositor and X11 session supports — and desktop-specific
+//! tools (`spectacle`, `gnome-screenshot`, `grim`, ImageMagick's `import`)
+//! are tried in turn when the portal is unavailable or refused. macOS uses
+//! `screencapture`.
+//!
+//! [`process_image`] downscales and JPEG-encodes captures so image payloads
+//! stay small for LLM context windows.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -15,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum ScreenshotError {
     /// The platform has no supported screenshot tool.
     UnsupportedPlatform,
-    /// The screenshot command failed.
+    /// Every capture method failed; the message lists each attempt.
     CommandFailed(String),
     /// Failed to read the captured file.
     IoError(std::io::Error),
@@ -27,7 +35,7 @@ impl std::fmt::Display for ScreenshotError {
             Self::UnsupportedPlatform => {
                 write!(f, "no supported screenshot tool for this platform")
             }
-            Self::CommandFailed(msg) => write!(f, "screenshot command failed: {msg}"),
+            Self::CommandFailed(msg) => write!(f, "screenshot capture failed: {msg}"),
             Self::IoError(e) => write!(f, "failed to read screenshot: {e}"),
         }
     }
@@ -35,8 +43,23 @@ impl std::fmt::Display for ScreenshotError {
 
 impl std::error::Error for ScreenshotError {}
 
+/// Where the app's content area sits on screen, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowRegion {
+    /// Screen X of the content area's top-left corner.
+    pub x: i32,
+    /// Screen Y of the content area's top-left corner.
+    pub y: i32,
+    /// Content width in physical pixels.
+    pub width: u32,
+    /// Content height in physical pixels.
+    pub height: u32,
+    /// Physical pixels per logical pixel on the window's display.
+    pub scale_factor: f64,
+}
+
 /// Generate a unique temp path without creating the file.
-/// Lets `screencapture` create the file itself — avoids the NamedTempFile
+/// Lets the capture tool create the file itself — avoids the NamedTempFile
 /// drop-deletes-file footgun entirely.
 fn unique_temp_path(suffix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -45,135 +68,212 @@ fn unique_temp_path(suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("lumina_mcp_{pid}_{n}{suffix}"))
 }
 
-/// Captures a full-screen screenshot, returning the PNG bytes.
-pub async fn capture_screenshot() -> Result<Vec<u8>, ScreenshotError> {
+/// Captures the whole display as PNG bytes.
+pub async fn capture_screen() -> Result<Vec<u8>, ScreenshotError> {
     let path = unique_temp_path(".png");
-
-    capture_to_file(&path).await?;
-
-    let bytes = std::fs::read(&path).map_err(ScreenshotError::IoError)?;
-    let _ = std::fs::remove_file(&path);
-    Ok(bytes)
+    capture_screen_to(&path).await?;
+    read_and_remove(&path)
 }
 
-/// Captures a screenshot of a specific window region.
-pub async fn capture_region(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, ScreenshotError> {
-    let path = unique_temp_path(".png");
-
-    capture_region_to_file(&path, x, y, w, h).await?;
-
-    let bytes = std::fs::read(&path).map_err(ScreenshotError::IoError)?;
-    let _ = std::fs::remove_file(&path);
-    Ok(bytes)
-}
-
-async fn capture_to_file(path: &Path) -> Result<(), ScreenshotError> {
+/// Captures the display and returns just the app window's content area.
+pub async fn capture_window_region(region: WindowRegion) -> Result<Vec<u8>, ScreenshotError> {
     #[cfg(target_os = "macos")]
     {
-        let output = tokio::process::Command::new("screencapture")
-            .args(["-C", "-x", "-t", "png"])
-            .arg(path)
-            .output()
-            .await
-            .map_err(|e| ScreenshotError::CommandFailed(e.to_string()))?;
+        // `screencapture -R` takes points, not pixels.
+        let scale = region.scale_factor;
+        let rect = format!(
+            "{},{},{},{}",
+            (f64::from(region.x) / scale).round() as i32,
+            (f64::from(region.y) / scale).round() as i32,
+            (f64::from(region.width) / scale).round() as i32,
+            (f64::from(region.height) / scale).round() as i32,
+        );
+        let path = unique_temp_path(".png");
+        run_capture_tool(
+            "screencapture",
+            &["-C", "-x", "-R", &rect, "-t", "png"],
+            &path,
+        )
+        .await
+        .map_err(ScreenshotError::CommandFailed)?;
+        return read_and_remove(&path);
+    }
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ScreenshotError::CommandFailed(stderr.into_owned()));
-        }
-        return Ok(());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let full = capture_screen().await?;
+        crop_png(&full, region.x, region.y, region.width, region.height)
+    }
+}
+
+fn read_and_remove(path: &Path) -> Result<Vec<u8>, ScreenshotError> {
+    let bytes = std::fs::read(path).map_err(ScreenshotError::IoError)?;
+    let _ = std::fs::remove_file(path);
+    Ok(bytes)
+}
+
+async fn capture_screen_to(path: &Path) -> Result<(), ScreenshotError> {
+    #[cfg(target_os = "macos")]
+    {
+        return run_capture_tool("screencapture", &["-C", "-x", "-t", "png"], path)
+            .await
+            .map_err(ScreenshotError::CommandFailed);
     }
 
     #[cfg(target_os = "linux")]
     {
-        // Try grim (Wayland) first, fall back to import (X11/ImageMagick)
-        let grim = tokio::process::Command::new("grim")
-            .arg(path)
-            .output()
-            .await;
-
-        match grim {
-            Ok(output) if output.status.success() => return Ok(()),
-            _ => {}
-        }
-
-        let import = tokio::process::Command::new("import")
-            .args(["-window", "root"])
-            .arg(path)
-            .output()
-            .await
-            .map_err(|e| {
-                ScreenshotError::CommandFailed(format!("neither grim nor import available: {e}"))
-            })?;
-
-        if !import.status.success() {
-            let stderr = String::from_utf8_lossy(&import.stderr);
-            return Err(ScreenshotError::CommandFailed(stderr.into_owned()));
-        }
-        return Ok(());
+        return linux::capture_screen_to(path).await;
     }
 
     #[allow(unreachable_code)]
-    Err(ScreenshotError::UnsupportedPlatform)
+    {
+        let _ = path;
+        Err(ScreenshotError::UnsupportedPlatform)
+    }
 }
 
-async fn capture_region_to_file(
-    path: &Path,
+/// Runs a capture tool that writes a PNG to its final argument.
+///
+/// Reports "not installed" distinctly from a tool that ran and failed, and
+/// treats a run that leaves no file behind as a failure even on exit 0.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_capture_tool(program: &str, args: &[&str], path: &Path) -> Result<(), String> {
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .arg(path)
+        .output()
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "not installed".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        return Err(if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            stderr.to_string()
+        });
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        _ => Err("exited successfully but wrote no image".to_string()),
+    }
+}
+
+/// Crops a PNG to a rectangle in its own pixel space, clamping to the image.
+pub fn crop_png(
+    png: &[u8],
     x: i32,
     y: i32,
-    w: i32,
-    h: i32,
-) -> Result<(), ScreenshotError> {
-    #[cfg(target_os = "macos")]
-    {
-        let region = format!("{x},{y},{w},{h}");
-        let output = tokio::process::Command::new("screencapture")
-            .args(["-C", "-x", "-R", &region, "-t", "png"])
-            .arg(path)
-            .output()
-            .await
-            .map_err(|e| ScreenshotError::CommandFailed(e.to_string()))?;
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ScreenshotError> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| ScreenshotError::CommandFailed(format!("failed to decode PNG: {e}")))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ScreenshotError::CommandFailed(stderr.into_owned()));
-        }
-        return Ok(());
+    let x0 = x.clamp(0, img.width() as i32) as u32;
+    let y0 = y.clamp(0, img.height() as i32) as u32;
+    let x1 = (i64::from(x) + i64::from(width)).clamp(0, i64::from(img.width())) as u32;
+    let y1 = (i64::from(y) + i64::from(height)).clamp(0, i64::from(img.height())) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Err(ScreenshotError::CommandFailed(format!(
+            "window region {width}x{height} at ({x}, {y}) lies outside the {}x{} capture",
+            img.width(),
+            img.height()
+        )));
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let geometry = format!("{x},{y} {w}x{h}");
-        let grim = tokio::process::Command::new("grim")
-            .args(["-g", &geometry])
-            .arg(path)
-            .output()
-            .await;
+    let cropped = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+    let mut buf = Cursor::new(Vec::new());
+    cropped
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| ScreenshotError::CommandFailed(format!("PNG encode failed: {e}")))?;
+    Ok(buf.into_inner())
+}
 
-        match grim {
-            Ok(output) if output.status.success() => return Ok(()),
-            _ => {}
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{ScreenshotError, run_capture_tool};
+
+    /// How long to wait for the portal. A compositor may show a permission
+    /// prompt on first use; if nobody answers it, the fallbacks get a turn.
+    const PORTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// Desktop capture tools in preference order, each taking the output
+    /// path as its final argument. `spectacle` (KDE) and `gnome-screenshot`
+    /// work on their own desktops under Wayland and X11; `grim` is
+    /// wlroots-only; `import` (ImageMagick) sees only X11 windows.
+    const FALLBACK_TOOLS: [(&str, &[&str]); 4] = [
+        ("spectacle", &["-b", "-n", "-o"]),
+        ("gnome-screenshot", &["-f"]),
+        ("grim", &[]),
+        ("import", &["-window", "root"]),
+    ];
+
+    pub async fn capture_screen_to(path: &Path) -> Result<(), ScreenshotError> {
+        let mut failures = Vec::new();
+
+        match tokio::time::timeout(PORTAL_TIMEOUT, portal_capture(path)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => failures.push(format!("portal: {e}")),
+            Err(_) => failures.push(format!(
+                "portal: no answer within {}s (a permission prompt may be waiting)",
+                PORTAL_TIMEOUT.as_secs()
+            )),
         }
 
-        let crop = format!("{w}x{h}+{x}+{y}");
-        let import = tokio::process::Command::new("import")
-            .args(["-window", "root", "-crop", &crop])
-            .arg(path)
-            .output()
-            .await
-            .map_err(|e| {
-                ScreenshotError::CommandFailed(format!("neither grim nor import available: {e}"))
-            })?;
-
-        if !import.status.success() {
-            let stderr = String::from_utf8_lossy(&import.stderr);
-            return Err(ScreenshotError::CommandFailed(stderr.into_owned()));
+        for (program, args) in FALLBACK_TOOLS {
+            match run_capture_tool(program, args, path).await {
+                Ok(()) => return Ok(()),
+                Err(e) => failures.push(format!("{program}: {e}")),
+            }
         }
-        return Ok(());
+
+        Err(ScreenshotError::CommandFailed(format!(
+            "every capture method failed — {}",
+            failures.join("; ")
+        )))
     }
 
-    #[allow(unreachable_code)]
-    Err(ScreenshotError::UnsupportedPlatform)
+    /// Asks `org.freedesktop.portal.Screenshot` for a non-interactive shot
+    /// and moves the file it wrote to `path`.
+    async fn portal_capture(path: &Path) -> Result<(), String> {
+        use ashpd::desktop::screenshot::Screenshot;
+
+        let request = Screenshot::request()
+            .interactive(false)
+            .modal(false)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let shot = request.response().map_err(|e| e.to_string())?;
+        let src = shot
+            .uri()
+            .to_file_path()
+            .map_err(|_| format!("portal returned a non-file URI: {}", shot.uri()))?;
+        move_file(&src, path)
+            .map_err(|e| format!("could not move {} into place: {e}", src.display()))
+    }
+
+    /// Rename where possible; the portal's file may live on another
+    /// filesystem than the temp dir, in which case copy and delete.
+    fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        if std::fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+        std::fs::copy(src, dst)?;
+        let _ = std::fs::remove_file(src);
+        Ok(())
+    }
 }
 
 /// Processed screenshot output with format metadata.
@@ -196,10 +296,7 @@ pub fn process_image(
     max_width: Option<u32>,
     quality: Option<u8>,
 ) -> Result<ProcessedImage, ScreenshotError> {
-    let needs_resize = max_width.is_some_and(|_| true);
-    let needs_jpeg = quality.is_some();
-
-    if !needs_resize && !needs_jpeg {
+    if max_width.is_none() && quality.is_none() {
         return Ok(ProcessedImage {
             bytes: png_bytes,
             mime_type: "image/png",
@@ -209,18 +306,15 @@ pub fn process_image(
     let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
         .map_err(|e| ScreenshotError::CommandFailed(format!("failed to decode PNG: {e}")))?;
 
-    let img = if let Some(max_w) = max_width {
-        if img.width() > max_w {
+    let img = match max_width {
+        Some(max_w) if img.width() > max_w => {
             img.resize(max_w, u32::MAX, image::imageops::FilterType::Lanczos3)
-        } else {
-            img
         }
-    } else {
-        img
+        _ => img,
     };
 
+    let mut buf = Cursor::new(Vec::new());
     if let Some(q) = quality {
-        let mut buf = Cursor::new(Vec::new());
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, q);
         img.write_with_encoder(encoder)
             .map_err(|e| ScreenshotError::CommandFailed(format!("JPEG encode failed: {e}")))?;
@@ -229,7 +323,6 @@ pub fn process_image(
             mime_type: "image/jpeg",
         })
     } else {
-        let mut buf = Cursor::new(Vec::new());
         img.write_to(&mut buf, image::ImageFormat::Png)
             .map_err(|e| ScreenshotError::CommandFailed(format!("PNG encode failed: {e}")))?;
         Ok(ProcessedImage {
@@ -243,12 +336,25 @@ pub fn process_image(
 mod tests {
     use super::*;
 
+    const PNG_HEADER: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    /// A 4x3 PNG whose pixel (x, y) is (x*50, y*80, 0).
+    fn gradient_png() -> Vec<u8> {
+        let img =
+            image::RgbImage::from_fn(4, 3, |x, y| image::Rgb([x as u8 * 50, y as u8 * 80, 0]));
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
     #[test]
     fn unique_temp_path_does_not_create_file() {
         let path = unique_temp_path(".png");
         assert!(
             !path.exists(),
-            "path should not exist yet — screencapture creates it"
+            "path should not exist yet — the tool creates it"
         );
     }
 
@@ -259,17 +365,58 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    // Integration tests below require macOS screen recording permission.
+    #[test]
+    fn crop_png_extracts_the_region() {
+        let cropped = crop_png(&gradient_png(), 1, 1, 2, 2).unwrap();
+        let img = image::load_from_memory(&cropped).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (2, 2));
+        assert_eq!(img.get_pixel(0, 0).0, [50, 80, 0]);
+        assert_eq!(img.get_pixel(1, 1).0, [100, 160, 0]);
+    }
+
+    #[test]
+    fn crop_png_clamps_to_the_image() {
+        let cropped = crop_png(&gradient_png(), -5, 2, 100, 100).unwrap();
+        let img = image::load_from_memory(&cropped).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (4, 1));
+        assert_eq!(img.get_pixel(3, 0).0, [150, 160, 0]);
+    }
+
+    #[test]
+    fn crop_png_rejects_a_region_outside_the_image() {
+        let err = crop_png(&gradient_png(), 10, 10, 2, 2).unwrap_err();
+        assert!(matches!(err, ScreenshotError::CommandFailed(_)));
+    }
+
+    #[test]
+    fn process_image_passes_png_through_untouched_by_default() {
+        let png = gradient_png();
+        let out = process_image(png.clone(), None, None).unwrap();
+        assert_eq!(out.mime_type, "image/png");
+        assert_eq!(out.bytes, png);
+    }
+
+    #[test]
+    fn process_image_downscales_and_encodes_jpeg() {
+        let out = process_image(gradient_png(), Some(2), Some(80)).unwrap();
+        assert_eq!(out.mime_type, "image/jpeg");
+        let img = image::load_from_memory(&out.bytes).unwrap();
+        assert_eq!(img.width(), 2);
+    }
+
+    #[test]
+    fn process_image_never_upscales() {
+        let out = process_image(gradient_png(), Some(800), None).unwrap();
+        assert_eq!(out.mime_type, "image/png");
+        assert_eq!(image::load_from_memory(&out.bytes).unwrap().width(), 4);
+    }
+
+    // Requires a desktop session (and on macOS, screen recording permission).
     // Run manually: cargo test --features mcp screenshot -- --ignored
-
-    const PNG_HEADER: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-
     #[tokio::test]
-    #[ignore = "requires macOS screen recording permission"]
-    async fn capture_screenshot_returns_valid_png() {
-        let bytes = capture_screenshot()
-            .await
-            .expect("capture_screenshot failed");
+    #[ignore = "requires a desktop session with screenshot permission"]
+    async fn capture_screen_returns_valid_png() {
+        let bytes = capture_screen().await.expect("capture_screen failed");
         assert!(
             bytes.len() > PNG_HEADER.len(),
             "screenshot too small ({} bytes)",
@@ -283,26 +430,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires macOS screen recording permission"]
-    async fn capture_region_returns_valid_png() {
-        let bytes = capture_region(0, 0, 100, 100)
-            .await
-            .expect("capture_region failed");
-        assert!(
-            bytes.len() > PNG_HEADER.len(),
-            "screenshot too small ({} bytes)",
-            bytes.len()
-        );
-        assert_eq!(
-            &bytes[..8],
-            &PNG_HEADER,
-            "screenshot does not have PNG header"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires macOS screen recording permission"]
-    async fn capture_screenshot_cleans_up_temp_file() {
+    #[ignore = "requires a desktop session with screenshot permission"]
+    async fn capture_screen_cleans_up_temp_file() {
         let tmp_dir = std::env::temp_dir();
         let count_pngs = || {
             std::fs::read_dir(&tmp_dir)
@@ -311,16 +440,8 @@ mod tests {
                 .filter(|e| e.path().extension().is_some_and(|ext| ext == "png"))
                 .count()
         };
-
         let before = count_pngs();
-        let _ = capture_screenshot()
-            .await
-            .expect("capture_screenshot failed");
-        let after = count_pngs();
-
-        assert!(
-            after <= before,
-            "temp file not cleaned up: before={before}, after={after}"
-        );
+        let _ = capture_screen().await.expect("capture_screen failed");
+        assert!(count_pngs() <= before, "temp file not cleaned up");
     }
 }

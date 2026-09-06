@@ -3,13 +3,22 @@
 //! This is the inverse of `websocket.rs` (which is a server apps embed).
 //! The MCP server uses this to query the widget tree and send commands.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol::{InspectorCommand, ProtocolMessage, WidgetSnapshot, WireFrameCapture};
+use crate::protocol::{
+    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
+};
+
+/// How long to wait for the app to answer a request that needs a frame.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors from the devtools WebSocket client.
 #[derive(Debug)]
@@ -24,6 +33,10 @@ pub enum ClientError {
     NoSnapshot,
     /// Element not found in the widget tree.
     ElementNotFound(u64),
+    /// The app refused to replay injected input (e.g. an unknown key name).
+    InputRejected(String),
+    /// The app could not read back its frame.
+    ScreenshotFailed(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -34,6 +47,10 @@ impl std::fmt::Display for ClientError {
             Self::ReceiveFailed(msg) => write!(f, "receive failed: {msg}"),
             Self::NoSnapshot => write!(f, "no widget tree snapshot available"),
             Self::ElementNotFound(id) => write!(f, "element not found: {id}"),
+            Self::InputRejected(reason) => write!(f, "input rejected by app: {reason}"),
+            Self::ScreenshotFailed(reason) => {
+                write!(f, "app could not capture its frame: {reason}")
+            }
         }
     }
 }
@@ -58,6 +75,10 @@ struct ClientState {
     pending_snapshot: Option<oneshot::Sender<WidgetSnapshot>>,
     /// Pending window info request.
     pending_window_info: Option<oneshot::Sender<WindowInfo>>,
+    /// Injected input awaiting its acknowledgement, keyed by sequence number.
+    pending_input: HashMap<u64, oneshot::Sender<Result<(), String>>>,
+    /// Pending screenshot request (PNG bytes, or the app's reason for failing).
+    pending_screenshot: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
     /// Sender for streaming frame captures to a collector.
     frame_capture_tx: Option<tokio::sync::mpsc::UnboundedSender<WireFrameCapture>>,
     /// Sender for streaming tracing messages to a collector.
@@ -68,6 +89,7 @@ struct ClientState {
 pub struct DevToolsClient {
     state: Arc<Mutex<ClientState>>,
     cmd_tx: tokio::sync::mpsc::Sender<String>,
+    next_input_seq: AtomicU64,
 }
 
 impl DevToolsClient {
@@ -83,6 +105,8 @@ impl DevToolsClient {
             snapshot: None,
             pending_snapshot: None,
             pending_window_info: None,
+            pending_input: HashMap::new(),
+            pending_screenshot: None,
             frame_capture_tx: None,
             tracing_tx: None,
         }));
@@ -146,6 +170,27 @@ impl DevToolsClient {
                                     });
                                 }
                             }
+                            ProtocolMessage::InputAck { seq, error } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_input.remove(&seq) {
+                                    let _ = tx.send(error.map_or(Ok(()), Err));
+                                }
+                            }
+                            ProtocolMessage::Screenshot { png_base64, .. } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_screenshot.take() {
+                                    let decoded = base64::engine::general_purpose::STANDARD
+                                        .decode(png_base64)
+                                        .map_err(|e| format!("malformed screenshot payload: {e}"));
+                                    let _ = tx.send(decoded);
+                                }
+                            }
+                            ProtocolMessage::ScreenshotFailed { reason } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_screenshot.take() {
+                                    let _ = tx.send(Err(reason));
+                                }
+                            }
                             ProtocolMessage::Event(_) => {}
                             ProtocolMessage::Command(_) => {}
                         }
@@ -159,7 +204,68 @@ impl DevToolsClient {
         // Detach the read task
         drop(read_handle);
 
-        Ok(Self { state, cmd_tx })
+        Ok(Self {
+            state,
+            cmd_tx,
+            next_input_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Replays input into the app and waits until it has been dispatched
+    /// and a frame rendered, so a following snapshot reflects its effect.
+    pub async fn inject_input(&self, input: SyntheticInput) -> Result<(), ClientError> {
+        let seq = self.next_input_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().await.pending_input.insert(seq, tx);
+
+        if let Err(e) = self
+            .send_command(InspectorCommand::InjectInput { seq, input })
+            .await
+        {
+            self.state.lock().await.pending_input.remove(&seq);
+            return Err(e);
+        }
+
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(reason))) => Err(ClientError::InputRejected(reason)),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                self.state.lock().await.pending_input.remove(&seq);
+                Err(ClientError::ReceiveFailed(
+                    "the app did not acknowledge the input — its frame loop must call \
+                     DevToolsServer::drain_input and dispatch what it returns"
+                        .into(),
+                ))
+            }
+        }
+    }
+
+    /// Asks the app for a PNG of its next presented frame.
+    ///
+    /// The app reads the frame back from its own swapchain, so this works
+    /// wherever the app renders — Wayland included — and shows exactly the
+    /// window content, without decorations or overlapping windows.
+    pub async fn capture_screenshot(&self) -> Result<Vec<u8>, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().await.pending_screenshot = Some(tx);
+
+        if let Err(e) = self.send_command(InspectorCommand::CaptureScreenshot).await {
+            self.state.lock().await.pending_screenshot = None;
+            return Err(e);
+        }
+
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
+            Ok(Ok(Ok(png))) => Ok(png),
+            Ok(Ok(Err(reason))) => Err(ClientError::ScreenshotFailed(reason)),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                self.state.lock().await.pending_screenshot = None;
+                Err(ClientError::ReceiveFailed(
+                    "screenshot request timed out".into(),
+                ))
+            }
+        }
     }
 
     /// Requests a fresh snapshot from the app and waits for it.
@@ -181,7 +287,7 @@ impl DevToolsClient {
             .map_err(|e| ClientError::SendFailed(e.to_string()))?;
 
         // Wait for snapshot response (with timeout)
-        match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
             Ok(Ok(snapshot)) => Ok(snapshot),
             Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
             Err(_) => {
@@ -209,7 +315,7 @@ impl DevToolsClient {
             .await
             .map_err(|e| ClientError::SendFailed(e.to_string()))?;
 
-        match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
             Ok(Ok(info)) => Ok(info),
             Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
             Err(_) => Err(ClientError::ReceiveFailed(
