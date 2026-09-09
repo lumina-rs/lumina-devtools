@@ -119,6 +119,10 @@ cargo build
 
 Requires a sibling checkout of `lumina` at `../lumina`.
 
+## Contributing
+
+Bug reports and feature requests are welcome without a patch — open an [issue](https://github.com/lumina-rs/lumina-devtools/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) for the design constraints every change must keep, how protocol changes are coordinated with lumina, and how to run the end-to-end test.
+
 ## License
 
 MIT OR Apache-2.0

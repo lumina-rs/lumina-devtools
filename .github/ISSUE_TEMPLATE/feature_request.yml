@@ -1,0 +1,15 @@
+name: Feature request
+description: Something Lumina DevTools should do that it can't today.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What were you trying to do, and what stopped you?
+      description: What a tool needs to see or do in a running app matters more to us than a proposed message shape.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried?

@@ -1,0 +1,47 @@
+name: Bug report
+description: Something is wrong, crashes, or misbehaves.
+labels: [bug]
+body:
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what you saw
+      description: Include the protocol messages around the failure or the tool's log if you have them.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest reproduction
+      description: The steps that trigger it, from a known starting point.
+    validations:
+      required: true
+  - type: input
+    id: frontend
+    attributes:
+      label: Frontend
+      description: lumina-mcp and the agent driving it, a raw WebSocket client, or the WASM bridge.
+      placeholder: lumina-mcp via Claude Code
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App under inspection
+      description: Which Lumina app or example, and which devtools feature it was built with.
+      placeholder: lumina-ui widgets_demo, --features devtools
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and display server
+      description: Screenshots and input replay differ per platform.
+      placeholder: Arch, Hyprland (Wayland) / macOS 15
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lumina DevTools version
+      description: Git commit or release.
