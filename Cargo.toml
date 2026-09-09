@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # WebSocket server for remote inspection
-tungstenite = "0.28"
+tungstenite = { version = "0.28", optional = true }
 
 # Tracing (structured diagnostics, replaces log)
 tracing = "0.1"
@@ -61,7 +61,7 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"], opti
 
 [features]
 default = ["websocket"]
-websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit"]
+websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite"]
 debug-overlay = ["lumina/debug-overlay"]
 wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]
 mcp = [

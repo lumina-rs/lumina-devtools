@@ -13,7 +13,7 @@ cargo build                          # build (library crate, no binary)
 cargo test                           # run tests
 cargo clippy                         # lint
 cargo fmt --check                    # check formatting
-cargo build --features wasm-bridge   # build with WASM bridge (requires wasm32 target)
+cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown   # WASM bridge
 ```
 
 **Requires sibling checkout** of `lumina` at `../lumina` (path dependency in Cargo.toml).
