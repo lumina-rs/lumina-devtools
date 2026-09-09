@@ -7,7 +7,7 @@ description = "Developer tooling and remote inspection for Lumina UIs"
 license = "MIT OR Apache-2.0"
 keywords = ["ui", "lumina", "devtools", "inspector", "debugging"]
 categories = ["gui", "development-tools::debugging"]
-rust-version = "1.88"
+rust-version = "1.94"
 
 [lib]
 name = "lumina_devtools"

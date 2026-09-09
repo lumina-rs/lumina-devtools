@@ -18,7 +18,7 @@ cargo build --features wasm-bridge   # build with WASM bridge (requires wasm32 t
 
 **Requires sibling checkout** of `lumina` at `../lumina` (path dependency in Cargo.toml).
 
-Rust edition 2024, minimum toolchain version 1.88.
+Rust edition 2024, minimum toolchain version 1.94.
 
 ## Architecture
 
