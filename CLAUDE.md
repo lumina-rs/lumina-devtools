@@ -80,7 +80,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 
 ## Git Worktrees
 
-**Worktrees must be created in `<workspace>/` as siblings to the real project directories.** The lumina projects (`lumina`, `lumina-ui`, `lumina-devtools`, `lumina-bevy`, `lumina-builder`, `lumina-orbital`, etc.) depend on each other via relative `path = "../lumina"` style paths in their `Cargo.toml` files. If a worktree is created in a nested or unrelated directory, these relative paths will break and the project won't compile.
+**Worktrees must be created in `<workspace>/` as siblings to the real project directories.** The projects depend on each other by relative path: `lumina` needs `../fontdf`, `lumina-ui` needs `../lumina` and `../lumina-devtools`, `lumina-builder` needs `../lumina` and `../lumina-ui`, `lumina-devtools` needs `../lumina`, and `lumina-website/demo` reaches two levels up for `lumina` and `lumina-ui`. A worktree in a nested or unrelated directory breaks those paths and the project won't compile.
 
 ## Commits
 
