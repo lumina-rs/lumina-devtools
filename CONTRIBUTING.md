@@ -65,6 +65,14 @@ Building requires a sibling checkout of `lumina` at `../lumina`.
 
 If you find a security issue, please report it privately via GitHub Security Advisories on the repository. Do not open a public issue for security vulnerabilities. The WebSocket server accepts commands that mutate a running app, so anything that lets an unintended client reach it counts.
 
+## AI-assisted contributions
+
+Using AI to write a patch is welcome here, and needs no apology or disclaimer in
+the pull request — it is how most of this codebase was written. What does not
+change: you own what you submit, you can explain why it works, and it meets the
+same bar as everything else in this repo. A patch nobody can explain is the
+problem, whatever wrote it.
+
 ## License
 
 By contributing, you agree that your contributions will be dual-licensed under MIT and Apache 2.0, at the user's option.

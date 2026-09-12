@@ -81,3 +81,12 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 ## Git Worktrees
 
 **Worktrees must be created in `<workspace>/` as siblings to the real project directories.** The lumina projects (`lumina`, `lumina-ui`, `lumina-devtools`, `lumina-bevy`, `lumina-builder`, `lumina-orbital`, etc.) depend on each other via relative `path = "../lumina"` style paths in their `Cargo.toml` files. If a worktree is created in a nested or unrelated directory, these relative paths will break and the project won't compile.
+
+## Commits
+
+No `Co-Authored-By:` or `Claude-Session:` trailers on commits in this repo. That
+the code is AI-written is stated deliberately and in one place — the "AI built,
+human stewarded" section of the README, and the site's `/ai.html` — rather than
+scattered through commit metadata, and a session URL is account-scoped metadata
+that does not belong in a public history. Write the message as the author of the
+change.

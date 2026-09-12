@@ -123,6 +123,18 @@ Requires a sibling checkout of `lumina` at `../lumina`.
 
 Bug reports and feature requests are welcome without a patch — open an [issue](https://github.com/lumina-rs/lumina-devtools/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) for the design constraints every change must keep, how protocol changes are coordinated with lumina, and how to run the end-to-end test.
 
+## AI built, human stewarded
+
+Lumina devtools is written with AI, and stewarded by a person. Direction, architecture,
+review, and the decision to merge anything are human, and someone who can say
+why the code is there answers for it when it turns out to be wrong.
+
+That is said here rather than left to be inferred from the commit history.
+Judge it the way you would judge any dependency you are thinking of taking on:
+read the source, run the tests, point it at the thing you actually need to
+build. Where it falls short, [open an issue](https://github.com/lumina-rs/lumina-devtools/issues)
+and it gets fixed.
+
 ## License
 
 Licensed under either of
