@@ -2,9 +2,9 @@
 name = "lumina-devtools"
 version = "0.1.0"
 edition = "2024"
-authors = ["Lumina Contributors"]
 description = "Developer tooling and remote inspection for Lumina UIs"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/lumina-rs/lumina-devtools"
 keywords = ["ui", "lumina", "devtools", "inspector", "debugging"]
 categories = ["gui", "development-tools::debugging"]
 rust-version = "1.94"

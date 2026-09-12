@@ -1,6 +1,6 @@
 # Lumina DevTools
 
-Remote inspection and debugging for [Lumina](https://github.com/example/lumina) UIs.
+Remote inspection and debugging for [Lumina](https://github.com/lumina-rs/lumina) UIs.
 
 Lumina DevTools bridges Lumina's built-in inspector to external tools over the network. Connect from Lumina Builder, a browser DevTools extension, or any tool that speaks the protocol — and get live widget tree inspection, property viewing, and element highlighting for any running Lumina app.
 
@@ -125,4 +125,17 @@ Bug reports and feature requests are welcome without a patch — open an [issue]
 
 ## License
 
-MIT OR Apache-2.0
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or
+  <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
