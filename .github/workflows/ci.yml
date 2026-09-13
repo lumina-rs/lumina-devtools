@@ -1,0 +1,191 @@
+# Build, test and audit lumina-devtools.
+#
+# Added 2026-09-13, when this was the only repo in the org with no CI at all.
+# Some of the crate was already being compiled by accident: lumina-ui's
+# `--each-feature` matrix reaches its own `devtools` feature, which pulls this
+# crate with `websocket` + `debug-overlay`. Nothing chose that coverage and
+# nothing covered the rest — the `mcp` feature and the `lumina-mcp` binary
+# (rmcp, tokio, ashpd, image) were compiled by nothing anywhere, `wasm-bridge`
+# likewise, and the 83 tests had never run outside a developer's machine. The
+# MCP server is the reason this crate exists, so that was exactly the wrong
+# gap to have.
+#
+# Repo layout follows the siblings: this crate reaches the engine via
+# `path = "../lumina"`, and lumina reaches fontdf the same way, so both check
+# out beside this one. Cargo loads path-dependency manifests during resolution
+# even for optional, feature-disabled dependencies, so fontdf must be present
+# even though nothing here enables it.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lumina-devtools
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: lumina-devtools
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/lumina
+          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
+          path: lumina
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/fontdf
+          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
+          path: fontdf
+      # gtk3/libxdo: --all-features reaches lumina's tray-icon and muda.
+      # wayland/xkbcommon: winit, which the websocket feature replays input
+      # through so it takes the app's real input path.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # cache-on-failure: the save step is skipped by default when a job fails,
+      # so a run that builds from cold and then trips clippy throws the whole
+      # build away and the next push starts cold again.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: lumina-devtools
+      # Clippy before the test build: a lint failure then costs the cheap
+      # metadata pass instead of a full compile.
+      #
+      # --all-targets so the lints cover the tests too. Without it a
+      # `cargo test` build can be full of warnings nobody sees.
+      - run: cargo clippy --all-features --all-targets -- -D warnings
+      - run: cargo test --all-features
+
+  # The feature sets no consumer compiles. `mcp` is the big one and the whole
+  # point of the crate; `websocket` alone is the only combination lumina-ui
+  # happens to exercise, and it is here so a break shows up in this repo rather
+  # than as a mystery failure in lumina-ui's matrix.
+  features:
+    name: Feature sets
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lumina-devtools
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - "websocket"
+          - "mcp"
+          - "websocket,mcp,debug-overlay"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: lumina-devtools
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/lumina
+          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
+          path: lumina
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/fontdf
+          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
+          path: fontdf
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: lumina-devtools
+      # Warnings are errors: in a lean feature set, a dead-code warning is the
+      # early signal that something drifted behind the wrong gate.
+      - run: cargo check --no-default-features --features "${{ matrix.features }}"
+        env:
+          RUSTFLAGS: "-D warnings"
+      # The binary is gated on `mcp` and so is skipped by every other set here;
+      # `cargo check` alone would never build it.
+      - run: cargo check --no-default-features --features mcp --bin lumina-mcp
+        if: contains(matrix.features, 'mcp')
+        env:
+          RUSTFLAGS: "-D warnings"
+
+  # wasm-bridge is wasm32-only and reaches wasm-bindgen and js-sys, which no
+  # native build compiles. Its own job because it needs a target, not a feature.
+  wasm:
+    name: wasm-bridge
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lumina-devtools
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: lumina-devtools
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/lumina
+          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
+          path: lumina
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/fontdf
+          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
+          path: fontdf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: lumina-devtools
+      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm-bridge
+        env:
+          RUSTFLAGS: "-D warnings"
+
+  # This crate carries its own lockfile over rmcp, tokio, tungstenite, image
+  # and ashpd, and until now nothing audited any of it.
+  security:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lumina-devtools
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: lumina-devtools
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/lumina
+          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
+          path: lumina
+      - uses: actions/checkout@v5
+        with:
+          repository: lumina-rs/fontdf
+          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
+          path: fontdf
+      - uses: dtolnay/rust-toolchain@stable
+      # Prebuilt binaries. `cargo install` builds both from source whenever the
+      # rust-cache misses, and they then ride along in every cache entry.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny check
+      # No --db needed here: deny.toml leaves cargo-deny on its own default
+      # path, so cargo-audit still owns ~/.cargo/advisory-db.
+      - run: cargo audit

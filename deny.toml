@@ -1,0 +1,51 @@
+# cargo-deny configuration — supply chain security for lumina-devtools
+# Run: cargo deny check
+
+# The MCP server and the wasm bridge are both optional, so a graph built from
+# default features would miss rmcp, tokio, ashpd and image entirely — most of
+# this crate's dependency surface, and the part no other repo compiles.
+[graph]
+all-features = true
+
+# No db-path here, deliberately: cargo-deny defaults to ~/.cargo/advisory-dbs,
+# and pointing it at ~/.cargo/advisory-db instead collides with cargo-audit,
+# which owns that directory and refuses to run against a clone it did not make.
+# (lumina and fontdf solve the same collision from the other end, passing
+# --db to cargo audit; either works, this one needs no flag at the call site.)
+[advisories]
+# Unmaintained is scoped to the workspace: transitive unmaintained crates
+# (the gtk3 bindings via tray-icon, ttf-parser via cosmic-text,
+# proc-macro-error) are ecosystem facts not actionable here.
+unmaintained = "workspace"
+yanked = "warn"
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MPL-2.0",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+
+[bans]
+multiple-versions = "warn"
+# Kept honest by the sibling deps carrying a version beside the path
+# (`{ version = "0.1", path = "../lumina" }`) — cargo resolves the path
+# locally and rewrites it on publish. Without that a versionless path dep
+# reads as a wildcard and this has to be relaxed to "allow", which is what
+# the org did before 2026-09-13.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
