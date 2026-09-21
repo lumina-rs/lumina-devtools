@@ -89,3 +89,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[lints.rust]
+# `forbid`, not `deny`: no `#[allow]` inside the crate can lift it, and the
+# table covers every target (examples, tests, benches), not just the library.
+unsafe_code = "forbid"
