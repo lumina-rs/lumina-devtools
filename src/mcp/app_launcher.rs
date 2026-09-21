@@ -219,12 +219,13 @@ impl Drop for AppLauncher {
 /// and killing that group, both cargo and the example binary are stopped.
 #[cfg(unix)]
 fn kill_process_group(child: &tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        // SAFETY: we created this process group via process_group(0) in launch(),
-        // and pid is a valid process group ID (PGID == PID of the group leader).
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    // `launch` made the child a group leader (`process_group(0)`), so its PID
+    // is also the group's ID.
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
     }
 }
 
