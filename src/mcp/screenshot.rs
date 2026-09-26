@@ -96,7 +96,7 @@ pub async fn capture_window_region(region: WindowRegion) -> Result<Vec<u8>, Scre
         )
         .await
         .map_err(ScreenshotError::CommandFailed)?;
-        return read_and_remove(&path);
+        read_and_remove(&path)
     }
 
     #[cfg(not(target_os = "macos"))]
