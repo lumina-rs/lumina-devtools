@@ -12,6 +12,8 @@
 //! - `LUMINA_LIVE_CLICK` — label of an element to click (optional)
 //! - `LUMINA_LIVE_TYPE` — text to type after clicking (optional)
 //! - `LUMINA_LIVE_OUT` — where to write the window screenshot (optional)
+//! - `LUMINA_LIVE_CONTINUITY` — set to record a continuity report around the
+//!   click and typing, and print it (optional)
 //!
 //! The widget tree is printed before and after the interaction so the
 //! effect can be checked by eye; the screenshot is the app's own frame
@@ -50,6 +52,21 @@ fn describe(node: &WidgetSnapshot, depth: usize, out: &mut String) {
     }
 }
 
+/// Waits until two widget snapshots 300 ms apart match: the UI has settled.
+async fn settle(client: &DevToolsClient) {
+    let mut last = String::new();
+    for _ in 0..20 {
+        let snapshot = client.request_snapshot().await.expect("snapshot");
+        let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        if json == last {
+            return;
+        }
+        last = json;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    println!("(the UI had not settled after 6 s)");
+}
+
 #[tokio::test]
 #[ignore = "needs a running Lumina app built with the devtools feature"]
 async fn drive_running_app() {
@@ -63,6 +80,14 @@ async fn drive_running_app() {
     let mut text = String::new();
     describe(&before, 0, &mut text);
     println!("--- tree before ---\n{text}");
+
+    let continuity = std::env::var_os("LUMINA_LIVE_CONTINUITY").is_some();
+    if continuity {
+        client
+            .start_continuity()
+            .await
+            .expect("continuity recording started");
+    }
 
     if let Ok(label) = std::env::var("LUMINA_LIVE_CLICK") {
         let target = find_element_by_label(&before, &label)
@@ -83,6 +108,15 @@ async fn drive_running_app() {
             .await
             .expect("text acknowledged");
         println!("typed {typed:?}");
+    }
+
+    if continuity {
+        settle(&client).await;
+        let report = client
+            .stop_continuity()
+            .await
+            .expect("continuity report");
+        println!("--- continuity ---\n{report}");
     }
 
     let after = client
