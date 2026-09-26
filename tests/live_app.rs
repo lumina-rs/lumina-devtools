@@ -11,6 +11,7 @@
 //! - `LUMINA_LIVE_URL` — devtools WebSocket (default `ws://127.0.0.1:9229`)
 //! - `LUMINA_LIVE_CLICK` — label of an element to click (optional)
 //! - `LUMINA_LIVE_TYPE` — text to type after clicking (optional)
+//! - `LUMINA_LIVE_KEY` — a key to press last, e.g. `Enter` (optional)
 //! - `LUMINA_LIVE_OUT` — where to write the window screenshot (optional)
 //! - `LUMINA_LIVE_CONTINUITY` — set to record a continuity report around the
 //!   click and typing, and print it (optional)
@@ -108,6 +109,14 @@ async fn drive_running_app() {
             .await
             .expect("text acknowledged");
         println!("typed {typed:?}");
+    }
+
+    if let Ok(key) = std::env::var("LUMINA_LIVE_KEY") {
+        client
+            .inject_input(SyntheticInput::KeyPress { key: key.clone() })
+            .await
+            .expect("key acknowledged");
+        println!("pressed {key:?}");
     }
 
     if continuity {
