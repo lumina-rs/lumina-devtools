@@ -38,7 +38,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -684,7 +684,10 @@ fn server_loop(
             broadcast(&mut clients, &json);
         }
 
-        // 3. Read inbound messages from clients
+        // 3. Send what a full socket buffer held back last time
+        flush_clients(&mut clients);
+
+        // 4. Read inbound messages from clients
         read_client_messages(&mut clients, &inbound_tx, &wake_hook);
 
         // Brief sleep to avoid busy-spinning
@@ -747,9 +750,26 @@ fn accept_new_clients(
 }
 
 /// Sends a JSON message to all connected clients, removing disconnected ones.
-fn broadcast(clients: &mut Vec<WebSocket<TcpStream>>, json: &str) {
-    clients.retain_mut(|ws| match ws.send(Message::Text(json.to_owned().into())) {
+fn broadcast<S: Read + Write>(clients: &mut Vec<WebSocket<S>>, json: &str) {
+    clients.retain_mut(|ws| keep_after_write(ws.send(Message::Text(json.to_owned().into()))));
+}
+
+/// Flushes every client's write buffer, removing disconnected ones.
+fn flush_clients<S: Read + Write>(clients: &mut Vec<WebSocket<S>>) {
+    clients.retain_mut(|ws| keep_after_write(ws.flush()));
+}
+
+/// Whether a client survives the outcome of a write.
+///
+/// The streams are non-blocking, so a full socket buffer answers
+/// `WouldBlock`. The message is not lost: tungstenite keeps it in its write
+/// buffer, and [`flush_clients`] sends it once the socket drains. Dropping
+/// the client there cut every tool off whenever a large snapshot met a
+/// client that had not read the last one yet.
+fn keep_after_write(result: Result<(), WsError>) -> bool {
+    match result {
         Ok(()) => true,
+        Err(WsError::Io(e)) if e.kind() == ErrorKind::WouldBlock => true,
         Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
             info!("Client disconnected during broadcast");
             false
@@ -762,7 +782,7 @@ fn broadcast(clients: &mut Vec<WebSocket<TcpStream>>, json: &str) {
             warn!("Broadcast error: {}", e);
             false
         }
-    });
+    }
 }
 
 /// Reads messages from all clients, forwarding commands to the main thread.
@@ -926,6 +946,53 @@ mod tests {
             sent(&rx).as_slice(),
             [ProtocolMessage::ContinuityFailed { .. }]
         ));
+    }
+
+    /// A socket whose writes can be made to refuse, as a full non-blocking
+    /// socket does.
+    struct FullableStream {
+        full: bool,
+        written: Vec<u8>,
+    }
+
+    impl Read for FullableStream {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for FullableStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.full {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_socket_keeps_its_client_and_sends_once_it_drains() {
+        let stream = FullableStream {
+            full: true,
+            written: Vec::new(),
+        };
+        let ws = WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+        let mut clients = vec![ws];
+
+        broadcast(&mut clients, "{\"type\":\"ContinuityRecordingStarted\"}");
+        assert_eq!(clients.len(), 1, "a full buffer is not a disconnect");
+        assert!(clients[0].get_ref().written.is_empty());
+
+        clients[0].get_mut().full = false;
+        flush_clients(&mut clients);
+        assert_eq!(clients.len(), 1);
+        let sent = String::from_utf8_lossy(&clients[0].get_ref().written).into_owned();
+        assert!(sent.contains("ContinuityRecordingStarted"), "{sent:?}");
     }
 
     #[test]

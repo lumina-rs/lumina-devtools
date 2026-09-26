@@ -112,10 +112,7 @@ async fn drive_running_app() {
 
     if continuity {
         settle(&client).await;
-        let report = client
-            .stop_continuity()
-            .await
-            .expect("continuity report");
+        let report = client.stop_continuity().await.expect("continuity report");
         println!("--- continuity ---\n{report}");
     }
 
