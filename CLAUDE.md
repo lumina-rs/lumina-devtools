@@ -47,7 +47,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 
 - `WidgetSnapshot` — recursive tree node: id, type_name, display_label, bounds, padding, margin, children
 - `InspectorEvent` — push diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
-- `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`
+- `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 - `SyntheticInput` — the input an `InjectInput` carries: pointer move/down/up/click, wheel scroll, key press, text
 - `ProtocolMessage` — tagged union wrapping commands, snapshots, and events for the wire
 

@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, error, info, info_span, warn};
 use tungstenite::Error as WsError;
@@ -57,6 +57,7 @@ use crate::protocol::{
 };
 use base64::Engine;
 use lumina::layout::ViewTree;
+use lumina::tools::ContinuityRecorder;
 use lumina::tools::InspectorEvent as LuminaEvent;
 
 /// Shared slot for the callback that wakes the app's event loop when an
@@ -119,6 +120,18 @@ pub struct DevToolsServer {
     /// Sequence numbers handed to the app since the last [`tick`](Self::tick);
     /// acknowledged there, once the frame that dispatched them has rendered.
     replayed_seqs: Mutex<Vec<u64>>,
+    /// The continuity recording a tool has started, sampled every
+    /// [`tick`](Self::tick) until it asks for the report.
+    continuity: Mutex<Option<ContinuityRecording>>,
+}
+
+/// A continuity recording in progress.
+struct ContinuityRecording {
+    recorder: ContinuityRecorder,
+    /// When the previous sampled frame was presented.
+    last_frame: Option<Instant>,
+    /// Report after the next sampled frame.
+    stop_requested: bool,
 }
 
 impl DevToolsServer {
@@ -137,6 +150,7 @@ impl DevToolsServer {
             wake_hook: Arc::new(Mutex::new(None)),
             pending_input: Mutex::new(VecDeque::new()),
             replayed_seqs: Mutex::new(Vec::new()),
+            continuity: Mutex::new(None),
         }
     }
 
@@ -237,7 +251,9 @@ impl DevToolsServer {
     /// 2. Broadcasts a snapshot of `view_tree` (including overlays) to clients
     /// 3. Drains inbound commands and handles internal ones (frame capture,
     ///    tracing toggles, debug overlay, screenshot requests)
-    /// 4. Acknowledges input the app replayed this frame
+    /// 4. Samples the frame into a continuity recording, if a tool started
+    ///    one, and reports it if the tool has asked
+    /// 5. Acknowledges input the app replayed this frame
     ///
     /// The `renderer` is needed for debug overlay changes, window queries,
     /// and screenshots. Pass `None` if you don't have a renderer reference
@@ -253,7 +269,36 @@ impl DevToolsServer {
         self.publish_screenshot(renderer.as_deref_mut());
         self.broadcast_snapshot(view_tree);
         self.handle_commands(renderer);
+        self.record_continuity(view_tree);
         self.ack_replayed_input();
+    }
+
+    /// Samples the frame just rendered into the running continuity
+    /// recording. Runs after commands are handled, so a start handled this
+    /// frame takes this frame as its baseline and a stop includes it.
+    fn record_continuity(&self, view_tree: &ViewTree) {
+        let mut slot = self.continuity.lock().unwrap();
+        let Some(recording) = slot.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = recording
+            .last_frame
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        recording.last_frame = Some(now);
+        let is_baseline = recording.recorder.is_empty();
+        recording.recorder.push(dt, view_tree.painted_regions());
+
+        if is_baseline {
+            self.send_message(&ProtocolMessage::ContinuityRecordingStarted);
+        }
+        if recording.stop_requested
+            && let Some(recording) = slot.take()
+        {
+            self.send_message(&ProtocolMessage::ContinuityReport {
+                report: recording.recorder.finish(),
+            });
+        }
     }
 
     /// Returns input tools have asked the app to replay, ready to dispatch.
@@ -404,6 +449,21 @@ impl DevToolsServer {
                     reason: "app gave the devtools server no renderer".into(),
                 }),
             },
+            InspectorCommand::StartContinuityRecording => {
+                *self.continuity.lock().unwrap() = Some(ContinuityRecording {
+                    recorder: ContinuityRecorder::new(),
+                    last_frame: None,
+                    stop_requested: false,
+                });
+            }
+            InspectorCommand::StopContinuityRecording => {
+                match self.continuity.lock().unwrap().as_mut() {
+                    Some(recording) => recording.stop_requested = true,
+                    None => self.send_message(&ProtocolMessage::ContinuityFailed {
+                        reason: "no continuity recording is running".into(),
+                    }),
+                }
+            }
             _ => {} // RequestSnapshot, Highlight, Select, etc.
         }
     }
@@ -803,6 +863,69 @@ mod tests {
         );
         assert!(server.drain_input(None).is_empty());
         assert!(server.replayed_seqs.lock().unwrap().is_empty());
+    }
+
+    /// A server that is not listening, with its outbound messages captured.
+    fn capturing_server() -> (DevToolsServer, Receiver<String>) {
+        let mut server = DevToolsServer::new(0);
+        let (tx, rx) = mpsc::channel();
+        server.outbound_tx = Some(tx);
+        (server, rx)
+    }
+
+    fn sent(rx: &Receiver<String>) -> Vec<ProtocolMessage> {
+        rx.try_iter()
+            .map(|json| serde_json::from_str(&json).expect("well-formed message"))
+            .collect()
+    }
+
+    fn laid_out_tree() -> ViewTree {
+        let root = lumina::View::new()
+            .key("root")
+            .style(lumina::Style::new().width(200.0).height(100.0));
+        let mut tree = ViewTree::new(root).expect("tree");
+        tree.compute_layout(200.0, 100.0).expect("layout");
+        tree
+    }
+
+    #[test]
+    fn continuity_recording_acknowledges_its_baseline_and_reports_every_frame() {
+        let (server, rx) = capturing_server();
+        let tree = laid_out_tree();
+
+        server.handle_command(InspectorCommand::StartContinuityRecording, &mut None);
+        server.record_continuity(&tree);
+        assert!(matches!(
+            sent(&rx).as_slice(),
+            [ProtocolMessage::ContinuityRecordingStarted]
+        ));
+
+        server.record_continuity(&tree);
+        server.handle_command(InspectorCommand::StopContinuityRecording, &mut None);
+        assert!(sent(&rx).is_empty(), "the report waits for the next frame");
+
+        server.record_continuity(&tree);
+        match sent(&rx).as_slice() {
+            [ProtocolMessage::ContinuityReport { report }] => {
+                assert_eq!(report.frames, 3);
+                assert!(report.is_continuous(), "{report}");
+            }
+            other => panic!("expected one report, got {other:?}"),
+        }
+        assert!(server.continuity.lock().unwrap().is_none());
+
+        server.record_continuity(&tree);
+        assert!(sent(&rx).is_empty(), "nothing records after the report");
+    }
+
+    #[test]
+    fn stopping_with_nothing_recording_says_so() {
+        let (server, rx) = capturing_server();
+        server.handle_command(InspectorCommand::StopContinuityRecording, &mut None);
+        assert!(matches!(
+            sent(&rx).as_slice(),
+            [ProtocolMessage::ContinuityFailed { .. }]
+        ));
     }
 
     #[test]

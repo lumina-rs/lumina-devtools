@@ -127,6 +127,51 @@ Incremental updates pushed as the UI changes.
 }
 ```
 
+### Continuity recording
+
+A tool checks that an interaction moves the UI as one thing by recording
+where every view is painted on each frame around it. The exchange has an
+order, because the recording's first frame is the baseline the change is
+measured from:
+
+1. The tool sends **StartContinuityRecording**.
+2. The app samples the next frame it presents and answers
+   **ContinuityRecordingStarted**. Input sent before this arrives can land in
+   the baseline frame, and the change is never seen.
+3. The tool sends the interaction (`InjectInput`) and waits for the UI to
+   settle.
+4. The tool sends **StopContinuityRecording**. The app samples one more
+   frame and answers **ContinuityReport**, or **ContinuityFailed** when
+   nothing was recording.
+
+```json
+{ "type": "Command", "method": "StartContinuityRecording" }
+{ "type": "ContinuityRecordingStarted" }
+{ "type": "Command", "method": "StopContinuityRecording" }
+{
+  "type": "ContinuityReport",
+  "report": {
+    "beside_motion": [],
+    "instant": [{
+      "name": "workshop-canvas",
+      "key": "workshop-canvas",
+      "frame": 1,
+      "changes": ["Resized"],
+      "before": [0.0, 0.0, 848.0, 720.0],
+      "after": [0.0, 0.0, 1200.0, 720.0]
+    }],
+    "frames": 6,
+    "truncated": false
+  }
+}
+```
+
+`beside_motion` holds jumps made while another region moved continuously:
+a part that snaps beside a part that glides. `instant` holds jumps in a
+recording where nothing moved, which may be a decision. The analysis is
+lumina's (`lumina::tools::ContinuityRecorder`); the app runs it and sends the
+result.
+
 ## Field Reference
 
 ### WidgetSnapshot

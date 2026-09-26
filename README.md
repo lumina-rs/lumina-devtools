@@ -66,6 +66,14 @@ macOS, and Windows:
   `screencapture`. The first portal use may show a permission prompt; if
   nobody answers it within 15 seconds the fallbacks run.
 
+- **Continuity** (`check_continuity`) performs one interaction while the
+  app records where every view is painted on each frame, and reports each
+  region whose position, size, zoom, scroll or opacity jumped instead of
+  moving. A jump beside something that moved continuously is the design
+  guide's "a change moves as one thing" failure, found without anyone
+  watching for it. The report is text, so it is cheap to run after every
+  interaction a walkthrough makes.
+
 Nothing X11-specific is required on Linux.
 
 ## Architecture
@@ -96,10 +104,11 @@ All messages are JSON. The protocol is intentionally small.
 - **WindowInfo** — content-area size and scale (position too, where the platform exposes one)
 - **InputAck** — an `InjectInput` was replayed and a frame rendered, or rejected with a reason
 - **Screenshot** / **ScreenshotFailed** — the frame read back from the swapchain as PNG, or why it could not be
+- **ContinuityRecordingStarted** / **ContinuityReport** / **ContinuityFailed** — a continuity recording sampled its baseline; what it found; or why it could not report
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 
 See [docs/protocol.md](docs/protocol.md) for message format details and examples.
 

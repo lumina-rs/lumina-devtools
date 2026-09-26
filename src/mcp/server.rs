@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 use super::app_launcher::AppLauncher;
 use super::screenshot::{self, WindowRegion};
 use super::ws_client::{self, DevToolsClient};
+use lumina::tools::ContinuityReport;
+
 use crate::protocol::SyntheticInput;
 
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:9229";
@@ -128,6 +130,16 @@ pub struct WaitForIdleParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CheckContinuityParams {
+    /// The interaction to check: one `click`, `hover`, `type_text`,
+    /// `press_key` or `scroll` step, written as in `batch`.
+    pub interaction: BatchAction,
+    /// How long to let the UI settle after the interaction, in milliseconds
+    /// (default: 5000).
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FrameStatsParams {
     /// Number of frames to capture (default: 60).
     pub frame_count: Option<u32>,
@@ -187,6 +199,11 @@ pub enum BatchAction {
     },
     /// Wait for UI to settle.
     WaitForIdle { timeout_ms: Option<u64> },
+    /// Perform one interaction and report what it moved discontinuously.
+    CheckContinuity {
+        interaction: Box<BatchAction>,
+        timeout_ms: Option<u64>,
+    },
     /// Get the element tree.
     ListElements {},
     /// Pause execution (capped at 5000ms).
@@ -216,6 +233,7 @@ fn batch_action_name(action: &BatchAction) -> &'static str {
         BatchAction::Scroll { .. } => "scroll",
         BatchAction::Screenshot { .. } => "screenshot",
         BatchAction::WaitForIdle { .. } => "wait_for_idle",
+        BatchAction::CheckContinuity { .. } => "check_continuity",
         BatchAction::ListElements {} => "list_elements",
         BatchAction::Sleep { .. } => "sleep",
     }
@@ -439,36 +457,24 @@ impl LuminaMcpServer {
             }
 
             BatchAction::WaitForIdle { timeout_ms } => {
-                if let Err(e) = self.ensure_connected().await {
-                    return BatchStepResult::Error(e);
-                }
-                let timeout = Duration::from_millis((*timeout_ms).unwrap_or(5000));
-                let start = tokio::time::Instant::now();
-
-                let client = self.ws_client.lock().await;
-                let Some(client) = client.as_ref() else {
-                    return BatchStepResult::Error("not connected".to_string());
-                };
-
-                let mut last_json = String::new();
-                while start.elapsed() < timeout {
-                    match client.request_snapshot().await {
-                        Ok(snapshot) => {
-                            let json = serde_json::to_string(&snapshot).unwrap_or_default();
-                            if json == last_json && !last_json.is_empty() {
-                                let ms = start.elapsed().as_millis();
-                                return BatchStepResult::Text(format!("settled in {ms}ms"));
-                            }
-                            last_json = json;
-                        }
-                        Err(e) => {
-                            return BatchStepResult::Error(format!("snapshot error: {e}"));
-                        }
+                match self.wait_until_idle(idle_timeout(*timeout_ms)).await {
+                    Ok(elapsed) => {
+                        BatchStepResult::Text(format!("settled in {}ms", elapsed.as_millis()))
                     }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Err(e) => BatchStepResult::Error(e),
                 }
-                BatchStepResult::Error(format!("timed out after {}ms", timeout.as_millis()))
             }
+
+            BatchAction::CheckContinuity {
+                interaction,
+                timeout_ms,
+            } => match self
+                .check_continuity_of(interaction, idle_timeout(*timeout_ms))
+                .await
+            {
+                Ok(report) => BatchStepResult::Text(report),
+                Err(e) => BatchStepResult::Error(e),
+            },
 
             BatchAction::ListElements {} => {
                 if let Err(e) = self.ensure_connected().await {
@@ -495,7 +501,104 @@ impl LuminaMcpServer {
     }
 }
 
+/// The settle timeout a tool was given, or the default.
+fn idle_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(5000))
+}
+
 impl LuminaMcpServer {
+    /// Polls widget snapshots until two in a row match, meaning the UI has
+    /// settled, and returns how long that took.
+    async fn wait_until_idle(&self, timeout: Duration) -> Result<Duration, String> {
+        self.ensure_connected().await?;
+        let start = tokio::time::Instant::now();
+
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return Err("not connected".to_string());
+        };
+
+        let mut last_json = String::new();
+        while start.elapsed() < timeout {
+            let snapshot = client
+                .request_snapshot()
+                .await
+                .map_err(|e| format!("snapshot error: {e}"))?;
+            let json = serde_json::to_string(&snapshot).unwrap_or_default();
+            if json == last_json && !last_json.is_empty() {
+                return Ok(start.elapsed());
+            }
+            last_json = json;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Err(format!("timed out after {}ms", timeout.as_millis()))
+    }
+
+    /// Records the app's painted regions around one interaction and returns
+    /// the interaction's result followed by the continuity report.
+    async fn check_continuity_of(
+        &self,
+        interaction: &BatchAction,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        if !matches!(
+            interaction,
+            BatchAction::Click { .. }
+                | BatchAction::Hover { .. }
+                | BatchAction::TypeText { .. }
+                | BatchAction::PressKey { .. }
+                | BatchAction::Scroll { .. }
+        ) {
+            return Err(format!(
+                "check_continuity wraps one interaction (click, hover, type_text, press_key \
+                 or scroll), not {}",
+                batch_action_name(interaction)
+            ));
+        }
+
+        self.ensure_connected().await?;
+        self.start_continuity().await?;
+
+        // Boxed: the interaction runs through the batch executor, which is
+        // itself where a check_continuity step arrives from.
+        let performed = match Box::pin(self.execute_batch_step(interaction)).await {
+            BatchStepResult::Text(msg) => msg,
+            BatchStepResult::Image { .. } => "ok".to_string(),
+            BatchStepResult::Error(e) => {
+                // Close the recording so the next check starts clean.
+                let _ = self.stop_continuity().await;
+                return Err(format!("{} failed: {e}", batch_action_name(interaction)));
+            }
+        };
+        let settled = self.wait_until_idle(timeout).await;
+        let report = self.stop_continuity().await?;
+
+        let mut out = format!("{} → {performed}\n{report}", batch_action_name(interaction));
+        if let Err(e) = settled {
+            out.push_str(&format!(
+                "\nThe UI had not settled ({e}); motion still running when the recording \
+                 stopped is judged only as far as it got."
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn start_continuity(&self) -> Result<(), String> {
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return Err("not connected".to_string());
+        };
+        client.start_continuity().await.map_err(|e| e.to_string())
+    }
+
+    async fn stop_continuity(&self) -> Result<ContinuityReport, String> {
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return Err("not connected".to_string());
+        };
+        client.stop_continuity().await.map_err(|e| e.to_string())
+    }
+
     async fn click_at(
         &self,
         element_id: Option<u64>,
@@ -1208,33 +1311,26 @@ impl LuminaMcpServer {
 
     #[tool(description = "Wait for the UI to become idle (animations settled)")]
     async fn wait_for_idle(&self, Parameters(params): Parameters<WaitForIdleParams>) -> String {
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
+        match self.wait_until_idle(idle_timeout(params.timeout_ms)).await {
+            Ok(_) => "UI is idle".to_string(),
+            Err(e) => format!("Error: {e}"),
         }
+    }
 
-        let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(5000));
-        let start = tokio::time::Instant::now();
-
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
-        };
-
-        let mut last_json = String::new();
-        while start.elapsed() < timeout {
-            match client.request_snapshot().await {
-                Ok(snapshot) => {
-                    let json = serde_json::to_string(&snapshot).unwrap_or_default();
-                    if json == last_json && !last_json.is_empty() {
-                        return "UI is idle".to_string();
-                    }
-                    last_json = json;
-                }
-                Err(e) => return format!("Snapshot error: {e}"),
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+    #[tool(
+        description = "Check that one interaction moves the UI as one thing. Records where every view is painted, frame by frame, performs the interaction (a click, hover, type_text, press_key or scroll step, as in batch), waits for the UI to settle, and reports each region whose position, size, zoom, scroll or opacity jumped instead of moving. Jumps while something else moved continuously are listed first as 'snap beside motion': a part that snaps beside a part that glides. A wholly instant change is listed as 'instant', to confirm it was decided. Regions a shared-element morph, exit animation or screen transition carries are trusted."
+    )]
+    async fn check_continuity(
+        &self,
+        Parameters(params): Parameters<CheckContinuityParams>,
+    ) -> String {
+        match self
+            .check_continuity_of(&params.interaction, idle_timeout(params.timeout_ms))
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => format!("Error: {e}"),
         }
-        format!("Timed out after {}ms", timeout.as_millis())
     }
 
     #[tool(
@@ -1291,7 +1387,7 @@ impl ServerHandler for LuminaMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
                  click, hover, type_text, press_key, scroll, resize, screenshot, \
-                 wait_for_idle, get_frame_stats, set_debug_overlay, \
+                 wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
                  get_tracing_snapshot, batch.",
         )
     }
@@ -1468,6 +1564,43 @@ mod tests {
             action,
             BatchAction::WaitForIdle { timeout_ms: None }
         ));
+    }
+
+    #[test]
+    fn deserialize_check_continuity_step() {
+        let json = r#"{"action": "check_continuity", "interaction": {"action": "click", "label": "Minify inspector"}}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        match action {
+            BatchAction::CheckContinuity {
+                interaction,
+                timeout_ms,
+            } => {
+                assert!(
+                    matches!(*interaction, BatchAction::Click { label: Some(ref l), .. } if l == "Minify inspector")
+                );
+                assert_eq!(timeout_ms, None);
+            }
+            other => panic!("expected CheckContinuity, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_continuity_wraps_only_an_interaction() {
+        let server = LuminaMcpServer::new();
+        for not_an_interaction in [
+            BatchAction::ListElements {},
+            BatchAction::WaitForIdle { timeout_ms: None },
+            BatchAction::CheckContinuity {
+                interaction: Box::new(BatchAction::PressKey { key: "Tab".into() }),
+                timeout_ms: None,
+            },
+        ] {
+            let err = server
+                .check_continuity_of(&not_an_interaction, Duration::from_millis(10))
+                .await
+                .expect_err("rejected before connecting");
+            assert!(err.contains("wraps one interaction"), "{err}");
+        }
     }
 
     #[test]

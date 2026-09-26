@@ -13,6 +13,8 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+use lumina::tools::ContinuityReport;
+
 use crate::protocol::{
     InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
 };
@@ -37,6 +39,8 @@ pub enum ClientError {
     InputRejected(String),
     /// The app could not read back its frame.
     ScreenshotFailed(String),
+    /// The app could not report a continuity recording.
+    ContinuityFailed(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -50,6 +54,9 @@ impl std::fmt::Display for ClientError {
             Self::InputRejected(reason) => write!(f, "input rejected by app: {reason}"),
             Self::ScreenshotFailed(reason) => {
                 write!(f, "app could not capture its frame: {reason}")
+            }
+            Self::ContinuityFailed(reason) => {
+                write!(f, "app could not report continuity: {reason}")
             }
         }
     }
@@ -79,6 +86,10 @@ struct ClientState {
     pending_input: HashMap<u64, oneshot::Sender<Result<(), String>>>,
     /// Pending screenshot request (PNG bytes, or the app's reason for failing).
     pending_screenshot: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
+    /// Pending continuity start, fulfilled once the baseline frame is sampled.
+    pending_continuity_start: Option<oneshot::Sender<()>>,
+    /// Pending continuity report (the report, or the app's reason for failing).
+    pending_continuity_report: Option<oneshot::Sender<Result<ContinuityReport, String>>>,
     /// Sender for streaming frame captures to a collector.
     frame_capture_tx: Option<tokio::sync::mpsc::UnboundedSender<WireFrameCapture>>,
     /// Sender for streaming tracing messages to a collector.
@@ -107,6 +118,8 @@ impl DevToolsClient {
             pending_window_info: None,
             pending_input: HashMap::new(),
             pending_screenshot: None,
+            pending_continuity_start: None,
+            pending_continuity_report: None,
             frame_capture_tx: None,
             tracing_tx: None,
         }));
@@ -191,6 +204,24 @@ impl DevToolsClient {
                                     let _ = tx.send(Err(reason));
                                 }
                             }
+                            ProtocolMessage::ContinuityRecordingStarted => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_continuity_start.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            ProtocolMessage::ContinuityReport { report } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_continuity_report.take() {
+                                    let _ = tx.send(Ok(report));
+                                }
+                            }
+                            ProtocolMessage::ContinuityFailed { reason } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_continuity_report.take() {
+                                    let _ = tx.send(Err(reason));
+                                }
+                            }
                             ProtocolMessage::Event(_) => {}
                             ProtocolMessage::Command(_) => {}
                         }
@@ -236,6 +267,61 @@ impl DevToolsClient {
                     "the app did not acknowledge the input — its frame loop must call \
                      DevToolsServer::drain_input and dispatch what it returns"
                         .into(),
+                ))
+            }
+        }
+    }
+
+    /// Starts a continuity recording and waits until the app has sampled its
+    /// baseline frame, so input sent afterwards lands in a later frame.
+    pub async fn start_continuity(&self) -> Result<(), ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().await.pending_continuity_start = Some(tx);
+
+        if let Err(e) = self
+            .send_command(InspectorCommand::StartContinuityRecording)
+            .await
+        {
+            self.state.lock().await.pending_continuity_start = None;
+            return Err(e);
+        }
+
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                self.state.lock().await.pending_continuity_start = None;
+                Err(ClientError::ReceiveFailed(
+                    "the app did not start a continuity recording — its frame loop must \
+                     call DevToolsServer::tick after rendering"
+                        .into(),
+                ))
+            }
+        }
+    }
+
+    /// Stops the running continuity recording after the app's next frame and
+    /// returns what it found.
+    pub async fn stop_continuity(&self) -> Result<ContinuityReport, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().await.pending_continuity_report = Some(tx);
+
+        if let Err(e) = self
+            .send_command(InspectorCommand::StopContinuityRecording)
+            .await
+        {
+            self.state.lock().await.pending_continuity_report = None;
+            return Err(e);
+        }
+
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
+            Ok(Ok(Ok(report))) => Ok(report),
+            Ok(Ok(Err(reason))) => Err(ClientError::ContinuityFailed(reason)),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                self.state.lock().await.pending_continuity_report = None;
+                Err(ClientError::ReceiveFailed(
+                    "continuity report timed out".into(),
                 ))
             }
         }

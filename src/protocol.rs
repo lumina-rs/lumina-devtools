@@ -224,6 +224,17 @@ pub enum InspectorCommand {
     /// Capture the window's next presented frame. The app answers with
     /// [`ProtocolMessage::Screenshot`] or [`ProtocolMessage::ScreenshotFailed`].
     CaptureScreenshot,
+    /// Start recording where every view is painted, frame by frame, for the
+    /// continuity test. The app samples the next frame it presents as the
+    /// baseline and answers with [`ProtocolMessage::ContinuityRecordingStarted`];
+    /// send the interaction under test only after that, or its first frame
+    /// is the baseline and the change is never seen. Replaces a recording
+    /// already running.
+    StartContinuityRecording,
+    /// Stop recording after the next presented frame, and analyse it. The
+    /// app answers with [`ProtocolMessage::ContinuityReport`], or
+    /// [`ProtocolMessage::ContinuityFailed`] when nothing was recording.
+    StopContinuityRecording,
 }
 
 /// Top-level protocol message wrapper.
@@ -295,6 +306,14 @@ pub enum ProtocolMessage {
     /// The app could not read its frame back (no renderer, or the surface
     /// does not support readback).
     ScreenshotFailed { reason: String },
+    /// A continuity recording has sampled its baseline frame.
+    ContinuityRecordingStarted,
+    /// What a continuity recording found.
+    ContinuityReport {
+        report: lumina::tools::ContinuityReport,
+    },
+    /// A continuity recording could not be reported.
+    ContinuityFailed { reason: String },
 }
 
 // =============================================================================
@@ -385,7 +404,9 @@ impl InspectorCommand {
             | Self::RequestWindowInfo
             | Self::Resize { .. }
             | Self::InjectInput { .. }
-            | Self::CaptureScreenshot => None,
+            | Self::CaptureScreenshot
+            | Self::StartContinuityRecording
+            | Self::StopContinuityRecording => None,
         }
     }
 }
@@ -794,6 +815,40 @@ mod tests {
             }
             _ => panic!("expected Snapshot"),
         }
+    }
+
+    #[test]
+    fn continuity_report_round_trips_json() {
+        use lumina::tools::{Change, ContinuityReport, Discontinuity};
+
+        let report = ContinuityReport {
+            beside_motion: vec![Discontinuity {
+                name: "workshop-canvas".into(),
+                key: "workshop-canvas".into(),
+                frame: 1,
+                changes: vec![Change::Resized],
+                before: Some([0.0, 0.0, 848.0, 720.0]),
+                after: Some([0.0, 0.0, 1200.0, 720.0]),
+            }],
+            instant: Vec::new(),
+            frames: 6,
+            truncated: false,
+        };
+        let msg = ProtocolMessage::ContinuityReport {
+            report: report.clone(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"type\":\"ContinuityReport\""));
+        match serde_json::from_str::<ProtocolMessage>(&json).unwrap() {
+            ProtocolMessage::ContinuityReport { report: back } => assert_eq!(back, report),
+            other => panic!("expected ContinuityReport, got {other:?}"),
+        }
+
+        let json = serde_json::to_string(&ProtocolMessage::Command(
+            InspectorCommand::StartContinuityRecording,
+        ))
+        .unwrap();
+        assert!(json.contains("\"method\":\"StartContinuityRecording\""));
     }
 
     #[test]
