@@ -10,6 +10,8 @@
 //!
 //! - `LUMINA_LIVE_URL` — devtools WebSocket (default `ws://127.0.0.1:9229`)
 //! - `LUMINA_LIVE_CLICK` — label of an element to click (optional)
+//! - `LUMINA_LIVE_CLICKS` — how many times to click it, `2` for a
+//!   double-click (default 1)
 //! - `LUMINA_LIVE_TYPE` — text to type after clicking (optional)
 //! - `LUMINA_LIVE_KEY` — a key to press last, e.g. `Enter` (optional)
 //! - `LUMINA_LIVE_OUT` — where to write the window screenshot (optional)
@@ -94,11 +96,17 @@ async fn drive_running_app() {
         let target = find_element_by_label(&before, &label)
             .unwrap_or_else(|| panic!("no element labelled {label:?}"));
         let (x, y) = element_center(&target.bounds);
-        client
-            .inject_input(SyntheticInput::Click { x, y, button: 0 })
-            .await
-            .expect("click acknowledged");
-        println!("clicked {label:?} at ({x:.0}, {y:.0})");
+        let clicks: u32 = std::env::var("LUMINA_LIVE_CLICKS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
+        for _ in 0..clicks {
+            client
+                .inject_input(SyntheticInput::Click { x, y, button: 0 })
+                .await
+                .expect("click acknowledged");
+        }
+        println!("clicked {label:?} {clicks}× at ({x:.0}, {y:.0})");
     }
 
     if let Ok(typed) = std::env::var("LUMINA_LIVE_TYPE") {
