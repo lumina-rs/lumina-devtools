@@ -24,7 +24,7 @@
 │                    Transport Layer                       │
 │                    lumina-devtools (this crate)          │
 │                                                         │
-│  protocol ──────── WidgetSnapshot, InspectorEvent,      │
+│  protocol ──────── WidgetSnapshot,                      │
 │                    InspectorCommand, ProtocolMessage     │
 │                                                         │
 │  websocket ─────── Local WS server on background thread │
@@ -53,8 +53,7 @@ All messages are JSON. The protocol is intentionally small — not trying to rep
 
 ```
 Tool → App:  InspectorCommand (RequestSnapshot, Highlight, Select, SetProperty)
-App → Tool:  ProtocolMessage::Snapshot (full tree on connect or on request)
-App → Tool:  ProtocolMessage::Event (incremental diffs as UI changes)
+App → Tool:  ProtocolMessage::Snapshot (full tree after every rendered frame while a tool is connected)
 ```
 
 ### Port Convention
@@ -68,9 +67,8 @@ Default port `9229` (matches Node.js inspector convention). Configurable via `De
 Transport-agnostic message types. No I/O, no threads — just `serde` types.
 
 - `WidgetSnapshot` — recursive tree node with id, type, label, bounds, padding, margin, children
-- `InspectorEvent` — diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
 - `InspectorCommand` — inbound: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`
-- `ProtocolMessage` — tagged union wrapping commands, snapshots, and events
+- `ProtocolMessage` — tagged union of every message on the wire, both directions
 
 ### `websocket`
 
@@ -78,14 +76,14 @@ WebSocket server adapter (feature: `websocket`, on by default).
 
 - Spawns a background thread with a TCP listener
 - Upgrades connections via `tungstenite`
-- Main thread sends snapshots/events via channel, receives commands via channel
+- Main thread sends snapshots via channel, only while a tool is connected, and receives commands via channel
 - Tracks connected clients, cleans up on disconnect
 
 ### `wasm_bridge`
 
 WASM/JS bridge adapter (feature: `wasm-bridge`, off by default).
 
-- `#[wasm_bindgen]` exports for `get_widget_tree()`, `send_command()`, `subscribe_events()`
+- `#[wasm_bindgen]` exports for `get_widget_tree()` and `send_command()`
 - Lets browser extensions read the widget tree from a canvas-rendered Lumina app
 - Only compiled on `wasm32` targets
 

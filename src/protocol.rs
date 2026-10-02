@@ -4,7 +4,7 @@
 //! inspection tools. All types are serializable and transport-agnostic.
 //!
 //! The devtools protocol types use internally-tagged serde representations
-//! (e.g., `#[serde(tag = "event")]`) for a cleaner wire format, while lumina's
+//! (e.g., `#[serde(tag = "type")]`) for a cleaner wire format, while lumina's
 //! core types use the default externally-tagged representation. `From` impls
 //! handle conversion between the two.
 
@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 
 // Type aliases for lumina's core types
 use lumina::tools::InspectorCommand as LuminaCommand;
-use lumina::tools::InspectorEvent as LuminaEvent;
 use lumina::tools::WidgetSnapshot as LuminaSnapshot;
 
 /// A serializable snapshot of a single widget and its subtree.
@@ -112,27 +111,6 @@ pub struct WireGpuPassTiming {
     pub label: String,
     /// GPU execution time in microseconds.
     pub gpu_us: f64,
-}
-
-/// Events emitted by the inspected app to keep tools synchronized.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event")]
-pub enum InspectorEvent {
-    /// The widget tree was rebuilt. Tools should request a new snapshot.
-    TreeRebuilt,
-    /// A node was added to the tree.
-    NodeAdded {
-        parent_id: u64,
-        node: WidgetSnapshot,
-    },
-    /// A node was removed from the tree.
-    NodeRemoved { id: u64 },
-    /// A property on a node changed.
-    PropertyChanged { id: u64, key: String, value: String },
-    /// A node's layout bounds changed.
-    LayoutChanged { id: u64, bounds: [f32; 4] },
-    /// The debug overlay mode changed.
-    DebugOverlayChanged { mode: String },
 }
 
 /// Input replayed into the app as if the user had produced it.
@@ -248,8 +226,6 @@ pub enum ProtocolMessage {
     Command(InspectorCommand),
     /// Full tree snapshot from the app.
     Snapshot { root: WidgetSnapshot },
-    /// Incremental event from the app.
-    Event(InspectorEvent),
     /// Per-frame render performance data.
     FrameCapture(WireFrameCapture),
     /// A tracing span was opened.
@@ -360,23 +336,6 @@ impl From<WidgetSnapshot> for LuminaSnapshot {
             expanded: s.expanded,
             selected: s.selected,
             checked: s.checked,
-        }
-    }
-}
-
-impl From<LuminaEvent> for InspectorEvent {
-    fn from(e: LuminaEvent) -> Self {
-        match e {
-            LuminaEvent::TreeRebuilt => Self::TreeRebuilt,
-            LuminaEvent::NodeAdded { parent_id, node } => Self::NodeAdded {
-                parent_id,
-                node: node.into(),
-            },
-            LuminaEvent::NodeRemoved { id } => Self::NodeRemoved { id },
-            LuminaEvent::PropertyChanged { id, key, value } => {
-                Self::PropertyChanged { id, key, value }
-            }
-            LuminaEvent::LayoutChanged { id, bounds } => Self::LayoutChanged { id, bounds },
         }
     }
 }
@@ -542,30 +501,6 @@ mod tests {
         assert_eq!(back.id, original.id);
         assert_eq!(back.type_name, original.type_name);
         assert_eq!(back.children.len(), original.children.len());
-    }
-
-    #[test]
-    fn event_conversion() {
-        let events = vec![
-            LuminaEvent::TreeRebuilt,
-            LuminaEvent::NodeRemoved { id: 42 },
-            LuminaEvent::PropertyChanged {
-                id: 1,
-                key: "label".into(),
-                value: "Hello".into(),
-            },
-            LuminaEvent::LayoutChanged {
-                id: 1,
-                bounds: [0.0, 0.0, 200.0, 100.0],
-            },
-        ];
-
-        for event in events {
-            let wire: InspectorEvent = event.into();
-            // Verify it serializes with the internally-tagged format
-            let json = serde_json::to_string(&wire).unwrap();
-            assert!(json.contains("\"event\""));
-        }
     }
 
     #[test]
@@ -792,16 +727,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_message_event_wire_format() {
-        let event = InspectorEvent::TreeRebuilt;
-        let msg = ProtocolMessage::Event(event);
-        let json = serde_json::to_string(&msg).unwrap();
-
-        assert!(json.contains("\"type\":\"Event\""));
-        assert!(json.contains("\"event\":\"TreeRebuilt\""));
-    }
-
-    #[test]
     fn protocol_message_round_trips_json() {
         let snapshot: WidgetSnapshot = sample_snapshot().into();
         let msg = ProtocolMessage::Snapshot { root: snapshot };
@@ -905,17 +830,6 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"method\":\"SetDebugOverlay\""));
         assert!(json.contains("\"wireframe\""));
-    }
-
-    #[test]
-    fn debug_overlay_event_wire_format() {
-        let event = InspectorEvent::DebugOverlayChanged {
-            mode: "z_index".into(),
-        };
-        let msg = ProtocolMessage::Event(event);
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"event\":\"DebugOverlayChanged\""));
-        assert!(json.contains("\"z_index\""));
     }
 
     #[test]
