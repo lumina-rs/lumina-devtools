@@ -46,27 +46,19 @@
 //!
 //! // Send a command
 //! wasm.send_command(JSON.stringify({ type: "Command", method: "Highlight", id: 42 }));
-//!
-//! // Subscribe to events
-//! wasm.subscribe_events((json) => {
-//!     const event = JSON.parse(json);
-//!     console.log("Inspector event:", event);
-//! });
 //! ```
 
 use std::cell::RefCell;
 
 use wasm_bindgen::prelude::*;
 
-use crate::protocol::{InspectorCommand, InspectorEvent, ProtocolMessage, WidgetSnapshot};
+use crate::protocol::{InspectorCommand, ProtocolMessage, WidgetSnapshot};
 
 thread_local! {
     /// The latest serialized widget tree snapshot (JSON string).
     static CURRENT_SNAPSHOT: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Pending commands from JS that the app should process.
     static PENDING_COMMANDS: RefCell<Vec<InspectorCommand>> = const { RefCell::new(Vec::new()) };
-    /// JS callbacks registered for event notifications.
-    static EVENT_CALLBACKS: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
 }
 
 // =============================================================================
@@ -87,22 +79,6 @@ pub fn update_snapshot(snapshot: &WidgetSnapshot) {
 /// Drains all pending commands sent from JS via [`send_command`].
 pub fn drain_commands() -> Vec<InspectorCommand> {
     PENDING_COMMANDS.with(|c| std::mem::take(&mut *c.borrow_mut()))
-}
-
-/// Emits an inspector event to all registered JS callbacks.
-pub fn emit_event(event: &InspectorEvent) {
-    let msg = ProtocolMessage::Event(event.clone());
-    if let Ok(json) = serde_json::to_string(&msg) {
-        EVENT_CALLBACKS.with(|cbs| {
-            let callbacks = cbs.borrow();
-            let js_str = JsValue::from_str(&json);
-            for cb in callbacks.iter() {
-                if let Err(e) = cb.call1(&JsValue::NULL, &js_str) {
-                    tracing::warn!("Event callback error: {:?}", e);
-                }
-            }
-        });
-    }
 }
 
 // =============================================================================
@@ -135,19 +111,4 @@ pub fn send_command(json: &str) {
             tracing::warn!("send_command: invalid JSON: {}", e);
         }
     }
-}
-
-/// Registers a JS callback to receive inspector events.
-///
-/// The callback receives a single argument: a JSON string representing
-/// a `ProtocolMessage::Event`.
-#[wasm_bindgen]
-pub fn subscribe_events(callback: js_sys::Function) {
-    EVENT_CALLBACKS.with(|cbs| cbs.borrow_mut().push(callback));
-}
-
-/// Removes all registered event callbacks.
-#[wasm_bindgen]
-pub fn clear_event_subscriptions() {
-    EVENT_CALLBACKS.with(|cbs| cbs.borrow_mut().clear());
 }

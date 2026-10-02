@@ -41,7 +41,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 
 # WASM bridge (optional, only meaningful on wasm32 targets)
 wasm-bindgen = { version = "0.2", optional = true }
-js-sys = { version = "0.3", optional = true }
 
 # MCP server dependencies (optional, behind "mcp" feature)
 rmcp = { version = "1.1", features = ["server", "macros", "transport-io"], optional = true }
@@ -67,7 +66,7 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"], opti
 default = ["websocket"]
 websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite"]
 debug-overlay = ["lumina/debug-overlay"]
-wasm-bridge = ["dep:wasm-bindgen", "dep:js-sys"]
+wasm-bridge = ["dep:wasm-bindgen"]
 mcp = [
     "dep:rmcp",
     "dep:tokio",

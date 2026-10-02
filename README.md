@@ -99,8 +99,7 @@ All messages are JSON. The protocol is intentionally small.
 
 ### App → Tool
 
-- **Snapshot** — full widget tree on connect or on request
-- **Event** — incremental diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
+- **Snapshot** — the full widget tree, after every rendered frame while a tool is connected
 - **WindowInfo** — content-area size and scale (position too, where the platform exposes one)
 - **InputAck** — an `InjectInput` was replayed and a frame rendered, or rejected with a reason
 - **Screenshot** / **ScreenshotFailed** — the frame read back from the swapchain as PNG, or why it could not be

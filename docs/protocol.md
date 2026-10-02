@@ -4,7 +4,9 @@ This document describes the JSON message format used between Lumina apps and ins
 
 ## Connection
 
-A Lumina app with devtools enabled listens on a WebSocket port (default `9229`). Tools connect and immediately receive a full `Snapshot` message. After that, the app pushes `Event` messages as the UI changes, and tools can send `Command` messages to interact with the app.
+A Lumina app with devtools enabled listens on a WebSocket port (default `9229`). While a tool is connected, the app sends a full `Snapshot` after every frame it renders, so a tool always holds the current tree; tools send `Command` messages to interact with the app. A tool that connects wakes the app, and its first snapshot arrives with the next frame. With no tool connected the app builds no snapshots at all.
+
+The tree is not sent as diffs. A rebuild gives every view a new `id`, so a diff could not match the views of two frames, and building the snapshot is most of the cost of sending it.
 
 ## Message Format
 
@@ -12,7 +14,7 @@ Every message is a JSON object with a `"type"` field that determines the shape.
 
 ### Snapshot (App → Tool)
 
-Sent on initial connection and in response to `RequestSnapshot`.
+Sent after every rendered frame while a tool is connected. `RequestSnapshot` wakes an idle app so one is sent.
 
 ```json
 {
@@ -36,56 +38,6 @@ Sent on initial connection and in response to `RequestSnapshot`.
       }
     ]
   }
-}
-```
-
-### Events (App → Tool)
-
-Incremental updates pushed as the UI changes.
-
-**TreeRebuilt** — the tree structure changed significantly; request a new snapshot.
-
-```json
-{ "type": "Event", "event": "TreeRebuilt" }
-```
-
-**NodeAdded** — a new node was inserted.
-
-```json
-{
-  "type": "Event",
-  "event": "NodeAdded",
-  "parent_id": 1,
-  "node": { "id": 5, "type_name": "TextInput", "display_label": "Search", ... }
-}
-```
-
-**NodeRemoved** — a node was removed.
-
-```json
-{ "type": "Event", "event": "NodeRemoved", "id": 5 }
-```
-
-**PropertyChanged** — a property value changed on a node.
-
-```json
-{
-  "type": "Event",
-  "event": "PropertyChanged",
-  "id": 2,
-  "key": "display_label",
-  "value": "Save As"
-}
-```
-
-**LayoutChanged** — a node's layout bounds changed (e.g., after resize).
-
-```json
-{
-  "type": "Event",
-  "event": "LayoutChanged",
-  "id": 2,
-  "bounds": [10.0, 10.0, 140.0, 40.0]
 }
 ```
 

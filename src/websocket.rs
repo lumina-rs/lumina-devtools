@@ -40,7 +40,7 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -52,13 +52,11 @@ use tungstenite::{Message, WebSocket};
 
 use crate::input_replay::{self, InjectedInput};
 use crate::protocol::{
-    InspectorCommand, InspectorEvent, ProtocolMessage, SyntheticInput, WidgetSnapshot,
-    WireFrameCapture,
+    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
 };
 use base64::Engine;
 use lumina::layout::ViewTree;
 use lumina::tools::ContinuityRecorder;
-use lumina::tools::InspectorEvent as LuminaEvent;
 
 /// Shared slot for the callback that wakes the app's event loop when an
 /// inbound command arrives (see [`DevToolsServer::set_wake_hook`]).
@@ -107,6 +105,9 @@ pub struct DevToolsServer {
     server_handle: Option<thread::JoinHandle<()>>,
     /// Shared flag to signal the background thread to stop.
     running: Arc<Mutex<bool>>,
+    /// How many tools are connected, kept by the WS thread. A snapshot is
+    /// built only while this is nonzero: building one is most of a tick.
+    connected_clients: Arc<AtomicUsize>,
     /// Whether frame capture streaming is enabled.
     frame_capture_enabled: Arc<AtomicBool>,
     /// Whether tracing forwarding is enabled.
@@ -145,6 +146,7 @@ impl DevToolsServer {
             inbound_rx: None,
             server_handle: None,
             running: Arc::new(Mutex::new(false)),
+            connected_clients: Arc::new(AtomicUsize::new(0)),
             frame_capture_enabled: Arc::new(AtomicBool::new(false)),
             tracing_enabled: Arc::new(AtomicBool::new(false)),
             wake_hook: Arc::new(Mutex::new(None)),
@@ -183,6 +185,11 @@ impl DevToolsServer {
         listener
             .set_nonblocking(true)
             .map_err(DevToolsError::BindFailed)?;
+        // Port 0 asks the OS for a free one; report the one it gave.
+        self.port = listener
+            .local_addr()
+            .map_err(DevToolsError::BindFailed)?
+            .port();
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>();
         let (inbound_tx, inbound_rx) = mpsc::channel::<InspectorCommand>();
@@ -192,6 +199,7 @@ impl DevToolsServer {
 
         *self.running.lock().unwrap() = true;
         let running = Arc::clone(&self.running);
+        let connected = Arc::clone(&self.connected_clients);
         let wake_hook = Arc::clone(&self.wake_hook);
         let port = self.port;
 
@@ -200,7 +208,14 @@ impl DevToolsServer {
             .spawn(move || {
                 let _span = info_span!("devtools_ws_server", port = port).entered();
                 info!("DevTools server listening on ws://127.0.0.1:{}", port);
-                server_loop(listener, outbound_rx, inbound_tx, running, wake_hook);
+                server_loop(
+                    listener,
+                    outbound_rx,
+                    inbound_tx,
+                    running,
+                    connected,
+                    wake_hook,
+                );
                 info!("DevTools server stopped");
             })
             .map_err(DevToolsError::BindFailed)?;
@@ -248,7 +263,8 @@ impl DevToolsServer {
     ///
     /// Call this once per frame after rendering. It:
     /// 1. Publishes a screenshot if the frame just rendered captured one
-    /// 2. Broadcasts a snapshot of `view_tree` (including overlays) to clients
+    /// 2. Broadcasts a snapshot of `view_tree` (including overlays) to
+    ///    clients, if any are connected
     /// 3. Drains inbound commands and handles internal ones (frame capture,
     ///    tracing toggles, debug overlay, screenshot requests)
     /// 4. Samples the frame into a continuity recording, if a tool started
@@ -468,7 +484,9 @@ impl DevToolsServer {
         }
     }
 
-    /// Returns the port this server is configured to listen on.
+    /// Returns the port this server listens on: the one it was created with,
+    /// or, for port 0, the one the OS assigned once [`start`](Self::start)
+    /// has bound it.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -482,9 +500,14 @@ impl DevToolsServer {
     ///
     /// Takes a snapshot from the `ViewTree`, converts it to the wire protocol
     /// format, and sends it to the background thread for distribution. This
-    /// call does not block on network I/O.
+    /// call does not block on network I/O. With no client connected it does
+    /// nothing; a tool that connects wakes the app, and the next frame's
+    /// snapshot reaches it.
     pub fn broadcast_snapshot(&self, view_tree: &ViewTree) {
         let Some(tx) = &self.outbound_tx else { return };
+        if self.connected_clients.load(Ordering::Relaxed) == 0 {
+            return;
+        }
 
         let mut snapshot: WidgetSnapshot = view_tree.snapshot().into();
         // Merge overlay trees (open menus, dropdowns, tooltips, modals)
@@ -500,23 +523,6 @@ impl DevToolsServer {
             }
             Err(e) => {
                 warn!("Failed to serialize snapshot: {}", e);
-            }
-        }
-    }
-
-    /// Broadcasts an inspector event to all connected clients.
-    pub fn broadcast_event(&self, event: LuminaEvent) {
-        let Some(tx) = &self.outbound_tx else { return };
-
-        let wire_event: InspectorEvent = event.into();
-        let msg = ProtocolMessage::Event(wire_event);
-
-        match serde_json::to_string(&msg) {
-            Ok(json) => {
-                let _ = tx.send(json);
-            }
-            Err(e) => {
-                warn!("Failed to serialize event: {}", e);
             }
         }
     }
@@ -662,6 +668,7 @@ fn server_loop(
     outbound_rx: Receiver<String>,
     inbound_tx: Sender<InspectorCommand>,
     running: Arc<Mutex<bool>>,
+    connected: Arc<AtomicUsize>,
     wake_hook: WakeHook,
 ) {
     let mut clients: Vec<WebSocket<TcpStream>> = Vec::new();
@@ -672,8 +679,17 @@ fn server_loop(
             break;
         }
 
-        // 1. Accept new connections (non-blocking)
+        // 1. Accept new connections (non-blocking). The app builds no
+        // snapshot while nobody is connected, so a newcomer wakes it: an
+        // idle app would otherwise send nothing until its next event.
+        let before = clients.len();
         accept_new_clients(&listener, &mut clients, &last_snapshot);
+        connected.store(clients.len(), Ordering::Relaxed);
+        if clients.len() > before
+            && let Some(hook) = wake_hook.lock().unwrap().as_ref()
+        {
+            hook();
+        }
 
         // 2. Drain outbound channel, broadcast to all clients
         while let Ok(json) = outbound_rx.try_recv() {
@@ -689,6 +705,13 @@ fn server_loop(
 
         // 4. Read inbound messages from clients
         read_client_messages(&mut clients, &inbound_tx, &wake_hook);
+
+        // Snapshots stop while nobody is connected, so the last one goes
+        // stale: a newcomer waits for a fresh one instead of starting from it.
+        connected.store(clients.len(), Ordering::Relaxed);
+        if clients.is_empty() {
+            last_snapshot = None;
+        }
 
         // Brief sleep to avoid busy-spinning
         thread::sleep(Duration::from_millis(2));
@@ -999,5 +1022,83 @@ mod tests {
     fn drain_input_is_empty_when_nothing_was_injected() {
         let server = DevToolsServer::new(0);
         assert!(server.drain_input(None).is_empty());
+    }
+
+    /// Polls `done` for up to two seconds.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+    fn connect(port: u16) -> Client {
+        let (client, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).expect("connect");
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = client.get_ref() {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .expect("read timeout");
+        }
+        client
+    }
+
+    /// The next text message, or `None` if none arrives within the timeout.
+    fn next_text(client: &mut Client) -> Option<String> {
+        match client.read() {
+            Ok(Message::Text(text)) => Some(text.as_str().to_owned()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn snapshots_flow_only_to_connected_tools_and_never_stale() {
+        let root = lumina::View::new().with_style(|s| s.width(40.0).height(20.0));
+        let mut tree = ViewTree::new(root).expect("tree");
+        tree.compute_layout(100.0, 100.0).expect("layout");
+
+        let mut server = DevToolsServer::new(0);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        server.set_wake_hook(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        server.start().expect("start");
+        let connected = || server.connected_clients.load(Ordering::Relaxed);
+
+        // Nobody is connected: the tick builds nothing.
+        assert_eq!(connected(), 0);
+        server.broadcast_snapshot(&tree);
+
+        let mut first = connect(server.port());
+        assert!(eventually(|| connected() == 1));
+        assert!(
+            eventually(|| wakes.load(Ordering::Relaxed) == 1),
+            "a connecting tool wakes the app so a snapshot follows"
+        );
+        server.broadcast_snapshot(&tree);
+        let snapshot = next_text(&mut first).expect("a snapshot while connected");
+        assert!(snapshot.contains("\"type\":\"Snapshot\""));
+
+        drop(first);
+        assert!(eventually(|| connected() == 0));
+        server.broadcast_snapshot(&tree);
+
+        let mut second = connect(server.port());
+        assert!(eventually(|| wakes.load(Ordering::Relaxed) == 2));
+        assert_eq!(
+            next_text(&mut second),
+            None,
+            "the snapshot from before the gap is stale and is not replayed"
+        );
+        server.broadcast_snapshot(&tree);
+        assert!(next_text(&mut second).is_some_and(|t| t.contains("Snapshot")));
+
+        server.stop();
     }
 }

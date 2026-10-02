@@ -222,7 +222,6 @@ impl DevToolsClient {
                                     let _ = tx.send(Err(reason));
                                 }
                             }
-                            ProtocolMessage::Event(_) => {}
                             ProtocolMessage::Command(_) => {}
                         }
                     }

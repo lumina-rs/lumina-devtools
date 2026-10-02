@@ -27,18 +27,18 @@ Frontends (Lumina Builder, browser extension, CLI)
     │
     ▼
 lumina-devtools (this crate)
-├── protocol    ── WidgetSnapshot, InspectorEvent, InspectorCommand, ProtocolMessage
+├── protocol    ── WidgetSnapshot, InspectorCommand, ProtocolMessage
 ├── websocket   ── WebSocket server on background thread (feature: websocket, default)
 └── wasm_bridge ── wasm-bindgen exports for JS (feature: wasm-bridge, off by default)
     │
     ▼
-lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent, InspectorCommand)
+lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorCommand)
 ```
 
 ### Module Responsibilities
 
 - **`protocol`** — Transport-agnostic JSON message types. No I/O, no threads, just serde types. This is the contract between apps and tools.
-- **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`. Also queues input injected by tools; the app replays it via `DevToolsServer::drain_input` and acknowledges it on the next `tick`.
+- **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`. `tick` sends a full snapshot every rendered frame while a tool is connected and builds none while nobody is; the tree is never sent as diffs (a rebuild gives every view a new id, so frames could not be matched). Also queues input injected by tools; the app replays it via `DevToolsServer::drain_input` and acknowledges it on the next `tick`.
 - **`input_replay`** — Expands `SyntheticInput` (window-content coordinates) into winit `WindowEvent`s for pointer/wheel input and Lumina `TextInputEvent`s for keys (winit key events cannot be constructed outside winit).
 - **`mcp`** — The `lumina-mcp` binary. Drives the app purely over the protocol: no OS-level input automation, no window positions. Window screenshots come from the app's own swapchain readback (`Renderer::request_screenshot`); full-screen screenshots ask the XDG portal first, then `spectacle`, `gnome-screenshot`, `grim`, `import`. This is what keeps it working on Wayland, where window positions do not exist and XTest injection is compositor-dependent.
 - **`wasm_bridge`** — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions inspecting canvas-rendered Lumina apps. Only compiled on `wasm32` targets.
@@ -46,16 +46,15 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorEvent,
 ### Key Types
 
 - `WidgetSnapshot` — recursive tree node: id, type_name, display_label, bounds, padding, margin, children
-- `InspectorEvent` — push diffs: `TreeRebuilt`, `NodeAdded`, `NodeRemoved`, `PropertyChanged`, `LayoutChanged`
 - `InspectorCommand` — inbound from tools: `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 - `SyntheticInput` — the input an `InjectInput` carries: pointer move/down/up/click, wheel scroll, key press, text
-- `ProtocolMessage` — tagged union wrapping commands, snapshots, and events for the wire
+- `ProtocolMessage` — tagged union of every message on the wire, both directions
 
 ### Relationship to Sibling Crates
 
-- **`lumina`** — provides `Inspector`, `InspectorData`, `ViewTree` query APIs, `WidgetSnapshot`, `InspectorEvent`, `InspectorCommand` (in `src/tools/inspector_protocol.rs`). This crate re-exports and transports those types.
+- **`lumina`** — provides `Inspector`, `InspectorData`, `ViewTree` query APIs, `WidgetSnapshot`, `InspectorCommand` (in `src/tools/inspector_protocol.rs`). This crate re-exports and transports those types.
 - **`lumina-builder`** — primary consumer. Its "live connect" mode connects to a running app via the WebSocket adapter to show the live widget tree and enable bidirectional inspection.
-- **`lumina-ui`** — no direct dependency.
+- **`lumina-ui`** — optional dependent: its `devtools` feature starts this server in the app runner and ticks it every rendered frame.
 
 ## Dependencies
 
