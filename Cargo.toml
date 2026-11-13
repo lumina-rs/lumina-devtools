@@ -89,6 +89,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# A panic ends the process where it happens. Nothing here catches one, and a
+# task that unwound would leave the MCP server running without it. This covers
+# the binaries built here; an app that links the crate keeps its own profile.
+[profile.release]
+panic = "abort"
+
 [lints.rust]
 # `forbid`, not `deny`: no `#[allow]` inside the crate can lift it, and the
 # table covers every target (examples, tests, benches), not just the library.
