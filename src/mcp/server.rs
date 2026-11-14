@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -1097,8 +1097,10 @@ impl LuminaMcpServer {
             )
         });
         Ok(match result {
-            Ok((base64, mime)) => CallToolResult::success(vec![Content::image(base64, mime)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("Screenshot failed: {e}"))]),
+            Ok((base64, mime)) => CallToolResult::success(vec![ContentBlock::image(base64, mime)]),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Screenshot failed: {e}"))])
+            }
         })
     }
 
@@ -1342,13 +1344,13 @@ impl LuminaMcpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let total = params.actions.len();
         if total == 0 {
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "No actions provided",
             )]));
         }
 
         let continue_on_err = params.continue_on_error.unwrap_or(false);
-        let mut contents: Vec<Content> = Vec::new();
+        let mut contents: Vec<ContentBlock> = Vec::new();
         let mut had_error = false;
 
         for (i, action) in params.actions.iter().enumerate() {
@@ -1357,14 +1359,14 @@ impl LuminaMcpServer {
 
             match self.execute_batch_step(action).await {
                 BatchStepResult::Text(msg) => {
-                    contents.push(Content::text(format!("{step} {name} → {msg}")));
+                    contents.push(ContentBlock::text(format!("{step} {name} → {msg}")));
                 }
                 BatchStepResult::Image { base64, mime } => {
-                    contents.push(Content::text(format!("{step} {name} → ok")));
-                    contents.push(Content::image(base64, mime));
+                    contents.push(ContentBlock::text(format!("{step} {name} → ok")));
+                    contents.push(ContentBlock::image(base64, mime));
                 }
                 BatchStepResult::Error(msg) => {
-                    contents.push(Content::text(format!("{step} {name} → ERROR: {msg}")));
+                    contents.push(ContentBlock::text(format!("{step} {name} → ERROR: {msg}")));
                     had_error = true;
                     if !continue_on_err {
                         break;
@@ -1383,8 +1385,8 @@ impl LuminaMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for LuminaMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
                  click, hover, type_text, press_key, scroll, resize, screenshot, \
                  wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
