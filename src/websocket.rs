@@ -283,7 +283,11 @@ impl DevToolsServer {
     /// ```
     pub fn tick(&self, view_tree: &ViewTree, mut renderer: Option<&mut lumina::Renderer>) {
         self.publish_screenshot(renderer.as_deref_mut());
-        self.broadcast_snapshot(view_tree);
+        let focused_id = renderer
+            .as_deref()
+            .and_then(|r| view_tree.accessibility_focus(r.interaction_state()))
+            .map(|id| id.0);
+        self.broadcast_snapshot_with_focus(view_tree, focused_id);
         self.handle_commands(renderer);
         self.record_continuity(view_tree);
         self.ack_replayed_input();
@@ -504,6 +508,10 @@ impl DevToolsServer {
     /// nothing; a tool that connects wakes the app, and the next frame's
     /// snapshot reaches it.
     pub fn broadcast_snapshot(&self, view_tree: &ViewTree) {
+        self.broadcast_snapshot_with_focus(view_tree, None);
+    }
+
+    fn broadcast_snapshot_with_focus(&self, view_tree: &ViewTree, focused_id: Option<u64>) {
         let Some(tx) = &self.outbound_tx else { return };
         if self.connected_clients.load(Ordering::Relaxed) == 0 {
             return;
@@ -514,6 +522,9 @@ impl DevToolsServer {
         // so that list_elements sees all visible content.
         for layer in view_tree.overlays() {
             snapshot.children.push(layer.tree.snapshot().into());
+        }
+        if let Some(id) = focused_id {
+            mark_focused(&mut snapshot, id);
         }
         let msg = ProtocolMessage::Snapshot { root: snapshot };
 
@@ -659,6 +670,20 @@ impl Drop for DevToolsServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Marks the widget whose ID matches `focused_id` in `node` or its subtree.
+fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
+    if node.id == focused_id {
+        node.focused = Some(true);
+        return true;
+    }
+    for child in &mut node.children {
+        if mark_focused(child, focused_id) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Background thread: accepts WebSocket connections, broadcasts outbound
@@ -902,6 +927,7 @@ mod tests {
             9,
             SyntheticInput::KeyPress {
                 key: "no-such-key".into(),
+                modifiers: Vec::new(),
             },
         );
         assert!(server.drain_input(None).is_empty());
@@ -1100,5 +1126,34 @@ mod tests {
         assert!(next_text(&mut second).is_some_and(|t| t.contains("Snapshot")));
 
         server.stop();
+    }
+
+    #[test]
+    fn mark_focused_sets_focused_only_on_matching_node() {
+        let mut root = WidgetSnapshot {
+            id: 1,
+            children: vec![
+                WidgetSnapshot {
+                    id: 2,
+                    ..Default::default()
+                },
+                WidgetSnapshot {
+                    id: 3,
+                    children: vec![WidgetSnapshot {
+                        id: 4,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(mark_focused(&mut root, 4));
+        assert_eq!(root.focused, None);
+        assert_eq!(root.children[0].focused, None);
+        assert_eq!(root.children[1].focused, None);
+        assert_eq!(root.children[1].children[0].focused, Some(true));
+        assert!(!mark_focused(&mut root, 99));
     }
 }

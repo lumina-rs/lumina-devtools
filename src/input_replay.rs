@@ -63,7 +63,7 @@ pub fn expand(input: &SyntheticInput, scale_factor: f64) -> Result<Vec<InjectedI
                 phase: TouchPhase::Moved,
             }));
         }
-        SyntheticInput::KeyPress { key } => out.extend(key_press(key)?),
+        SyntheticInput::KeyPress { key, modifiers } => out.extend(key_press(key, modifiers)?),
         SyntheticInput::Text { text } => out.extend(text.chars().map(char_event)),
     }
     Ok(out)
@@ -93,35 +93,64 @@ fn mouse_input(button: u8, state: ElementState) -> InjectedInput {
 }
 
 fn char_event(ch: char) -> InjectedInput {
-    InjectedInput::Text(TextInputEvent::Key(KeyEvent::char(
-        ch,
-        Modifiers::default(),
-    )))
+    char_event_with_modifiers(ch, Modifiers::default())
+}
+
+fn char_event_with_modifiers(ch: char, modifiers: Modifiers) -> InjectedInput {
+    InjectedInput::Text(TextInputEvent::Key(KeyEvent::char(ch, modifiers)))
+}
+
+/// Parses modifier names (`shift`, `ctrl`/`control`, `alt`/`option`,
+/// `cmd`/`command`/`meta`/`super`/`win`, `primary`/`accel`) into [`Modifiers`].
+pub fn parse_modifiers(names: &[String]) -> Result<Modifiers, String> {
+    let mut mods = Modifiers::default();
+    for raw in names {
+        match raw.to_lowercase().as_str() {
+            "shift" => mods.shift = true,
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" | "option" | "opt" => mods.alt = true,
+            "cmd" | "command" | "meta" | "super" | "win" => mods.meta = true,
+            "primary" | "accel" => {
+                if cfg!(target_os = "macos") {
+                    mods.meta = true;
+                } else {
+                    mods.ctrl = true;
+                }
+            }
+            _ => return Err(format!("unrecognized modifier \"{raw}\"")),
+        }
+    }
+    Ok(mods)
 }
 
 /// A physical keystroke is a key-down, the text it produces (if any), then
 /// a key-up — the order winit delivers and `ViewTree::handle_window_event`
-/// dispatches for a real press.
-fn key_press(name: &str) -> Result<Vec<InjectedInput>, String> {
+/// dispatches for a real press. Shortcut chords (with ctrl, alt, or meta held)
+/// omit the character event so they do not also type into a focused text field.
+fn key_press(name: &str, modifier_names: &[String]) -> Result<Vec<InjectedInput>, String> {
+    let mods = parse_modifiers(modifier_names)?;
     let key = parse_key(name);
-    let text = key_text(name, key);
+    let suppress_text = mods.ctrl || mods.alt || mods.meta;
+    let text = if suppress_text {
+        None
+    } else {
+        key_text(name, key, mods.shift)
+    };
     if key.is_none() && text.is_none() {
         return Err(format!("unrecognized key \"{name}\""));
     }
     let mut out = Vec::with_capacity(3);
     if let Some(key) = key {
         out.push(InjectedInput::Text(TextInputEvent::Key(KeyEvent::down(
-            key,
-            Modifiers::default(),
+            key, mods,
         ))));
     }
     if let Some(ch) = text {
-        out.push(char_event(ch));
+        out.push(char_event_with_modifiers(ch, mods));
     }
     if let Some(key) = key {
         out.push(InjectedInput::Text(TextInputEvent::Key(KeyEvent::up(
-            key,
-            Modifiers::default(),
+            key, mods,
         ))));
     }
     Ok(out)
@@ -129,7 +158,7 @@ fn key_press(name: &str) -> Result<Vec<InjectedInput>, String> {
 
 /// The character a key press produces, mirroring the `text` winit attaches
 /// to a `KeyboardInput` for that key.
-fn key_text(name: &str, key: Option<Key>) -> Option<char> {
+fn key_text(name: &str, key: Option<Key>, shift: bool) -> Option<char> {
     match key {
         Some(Key::Enter) => Some('\r'),
         Some(Key::Tab) => Some('\t'),
@@ -137,7 +166,13 @@ fn key_text(name: &str, key: Option<Key>) -> Option<char> {
         _ => {
             let mut chars = name.chars();
             match (chars.next(), chars.next()) {
-                (Some(ch), None) => Some(ch),
+                (Some(ch), None) => {
+                    if shift && ch.is_ascii_lowercase() {
+                        Some(ch.to_ascii_uppercase())
+                    } else {
+                        Some(ch)
+                    }
+                }
                 _ => None,
             }
         }
@@ -387,6 +422,7 @@ mod tests {
         let events = expand(
             &SyntheticInput::KeyPress {
                 key: "Enter".into(),
+                modifiers: Vec::new(),
             },
             1.0,
         )
@@ -399,15 +435,98 @@ mod tests {
 
     #[test]
     fn single_character_key_maps_to_key_and_text() {
-        let events = expand(&SyntheticInput::KeyPress { key: "a".into() }, 1.0).unwrap();
+        let events = expand(
+            &SyntheticInput::KeyPress {
+                key: "a".into(),
+                modifiers: Vec::new(),
+            },
+            1.0,
+        )
+        .unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(key_event(&events[0]).key(), Some(Key::A));
         assert_eq!(key_event(&events[2]).key(), Some(Key::A));
     }
 
     #[test]
+    fn shortcut_chord_carries_modifiers_and_omits_text() {
+        let events = expand(
+            &SyntheticInput::KeyPress {
+                key: "z".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
+            },
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2, "shortcut chord emits down + up only");
+        let down = key_event(&events[0]);
+        assert_eq!(down.key(), Some(Key::Z));
+        assert_eq!(
+            down.modifiers(),
+            Modifiers {
+                shift: true,
+                meta: true,
+                ..Default::default()
+            }
+        );
+        let up = key_event(&events[1]);
+        assert_eq!(up.key(), Some(Key::Z));
+        assert_eq!(up.modifiers(), down.modifiers());
+    }
+
+    #[test]
+    fn shift_character_emits_uppercase_char_with_shift() {
+        let events = expand(
+            &SyntheticInput::KeyPress {
+                key: "a".into(),
+                modifiers: vec!["shift".into()],
+            },
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            key_event(&events[1]),
+            KeyEvent::Char {
+                ch: 'A',
+                modifiers: Modifiers { shift: true, .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn primary_modifier_matches_platform_convention() {
+        let mods = parse_modifiers(&["primary".into()]).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(mods.meta && !mods.ctrl);
+        } else {
+            assert!(mods.ctrl && !mods.meta);
+        }
+    }
+
+    #[test]
+    fn unknown_modifier_is_rejected() {
+        let err = expand(
+            &SyntheticInput::KeyPress {
+                key: "z".into(),
+                modifiers: vec!["hyper".into()],
+            },
+            1.0,
+        )
+        .unwrap_err();
+        assert!(err.contains("hyper"));
+    }
+
+    #[test]
     fn character_without_a_key_is_text_only() {
-        let events = expand(&SyntheticInput::KeyPress { key: "é".into() }, 1.0).unwrap();
+        let events = expand(
+            &SyntheticInput::KeyPress {
+                key: "é".into(),
+                modifiers: Vec::new(),
+            },
+            1.0,
+        )
+        .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(key_event(&events[0]).key(), None);
     }
@@ -415,7 +534,14 @@ mod tests {
     #[test]
     fn navigation_keys_produce_no_text() {
         for name in ["escape", "up", "f5", "backspace", "delete", "home"] {
-            let events = expand(&SyntheticInput::KeyPress { key: name.into() }, 1.0).unwrap();
+            let events = expand(
+                &SyntheticInput::KeyPress {
+                    key: name.into(),
+                    modifiers: Vec::new(),
+                },
+                1.0,
+            )
+            .unwrap();
             assert_eq!(events.len(), 2, "{name} should be down + up only");
         }
     }
@@ -425,6 +551,7 @@ mod tests {
         let err = expand(
             &SyntheticInput::KeyPress {
                 key: "hyperspace".into(),
+                modifiers: Vec::new(),
             },
             1.0,
         )

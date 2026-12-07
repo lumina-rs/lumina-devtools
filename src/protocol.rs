@@ -63,6 +63,9 @@ pub struct WidgetSnapshot {
     /// Whether the element is checked (checkboxes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Whether the element currently holds keyboard focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
 }
 
 /// Per-frame rendering performance data from the compositor.
@@ -147,8 +150,13 @@ pub enum SyntheticInput {
     },
     /// Press and release one key by name: `enter`, `tab`, `escape`, `space`,
     /// `backspace`, `delete`, arrows, `home`/`end`/`pageup`/`pagedown`,
-    /// `f1`–`f12`, or a single character.
-    KeyPress { key: String },
+    /// `f1`–`f12`, or a single character, with optional modifiers (`shift`,
+    /// `ctrl`, `alt`, `cmd`/`meta`/`super`, `primary`).
+    KeyPress {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+    },
     /// Type a string, one character event per character.
     Text { text: String },
 }
@@ -314,6 +322,7 @@ impl From<LuminaSnapshot> for WidgetSnapshot {
             expanded: s.expanded,
             selected: s.selected,
             checked: s.checked,
+            focused: None,
         }
     }
 }
@@ -610,6 +619,11 @@ mod tests {
             },
             SyntheticInput::KeyPress {
                 key: "enter".into(),
+                modifiers: Vec::new(),
+            },
+            SyntheticInput::KeyPress {
+                key: "z".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
             },
             SyntheticInput::Text {
                 text: "hello".into(),
@@ -639,6 +653,35 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&rejected).unwrap(),
             r#"{"type":"InputAck","seq":4,"error":"unrecognized key"}"#
+        );
+    }
+
+    #[test]
+    fn key_press_without_modifiers_is_backward_compatible() {
+        let legacy = r#"{"input":"KeyPress","key":"enter"}"#;
+        let parsed: SyntheticInput = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            SyntheticInput::KeyPress {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+            }
+        );
+        // Empty modifiers are omitted on the wire.
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), legacy);
+
+        let chord = SyntheticInput::KeyPress {
+            key: "z".into(),
+            modifiers: vec!["cmd".into(), "shift".into()],
+        };
+        let json = serde_json::to_string(&chord).unwrap();
+        assert_eq!(
+            json,
+            r#"{"input":"KeyPress","key":"z","modifiers":["cmd","shift"]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SyntheticInput>(&json).unwrap(),
+            chord
         );
     }
 

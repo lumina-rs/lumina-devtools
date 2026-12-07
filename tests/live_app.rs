@@ -121,7 +121,10 @@ async fn drive_running_app() {
 
     if let Ok(key) = std::env::var("LUMINA_LIVE_KEY") {
         client
-            .inject_input(SyntheticInput::KeyPress { key: key.clone() })
+            .inject_input(SyntheticInput::KeyPress {
+                key: key.clone(),
+                modifiers: Vec::new(),
+            })
             .await
             .expect("key acknowledged");
         println!("pressed {key:?}");

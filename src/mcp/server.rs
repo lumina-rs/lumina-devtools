@@ -57,6 +57,36 @@ pub struct ClickParams {
     pub x: Option<f32>,
     /// Y in logical pixels from the top of the window content area.
     pub y: Option<f32>,
+    /// Mouse button: "left" (default), "right", or "middle".
+    pub button: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DragParams {
+    /// Starting element ID.
+    pub from_element_id: Option<u64>,
+    /// Starting element label.
+    pub from_label: Option<String>,
+    /// Starting X in logical pixels from the left of the window content area.
+    pub from_x: Option<f32>,
+    /// Starting Y in logical pixels from the top of the window content area.
+    pub from_y: Option<f32>,
+    /// Ending element ID (alternative to `to_label`, `to_x`/`to_y`, or `dx`/`dy`).
+    pub to_element_id: Option<u64>,
+    /// Ending element label.
+    pub to_label: Option<String>,
+    /// Ending X in logical pixels from the left of the window content area.
+    pub to_x: Option<f32>,
+    /// Ending Y in logical pixels from the top of the window content area.
+    pub to_y: Option<f32>,
+    /// Horizontal drag delta in logical pixels from the start point (alternative to `to_*`).
+    pub dx: Option<f32>,
+    /// Vertical drag delta in logical pixels from the start point (alternative to `to_*`).
+    pub dy: Option<f32>,
+    /// Mouse button: "left" (default), "right", or "middle".
+    pub button: Option<String>,
+    /// Number of intermediate pointer-move steps (default: 10, clamped to 1..=60).
+    pub steps: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -79,8 +109,10 @@ pub struct TypeTextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PressKeyParams {
-    /// Key name: enter, tab, escape, space, up, down, left, right, f1-f12, or a single character.
+    /// Key name: enter, tab, escape, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, or a single character.
     pub key: String,
+    /// Optional modifier keys to hold: "shift", "ctrl", "alt"/"option", "cmd"/"meta"/"super", or "primary".
+    pub modifiers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -170,6 +202,25 @@ pub enum BatchAction {
         label: Option<String>,
         x: Option<f32>,
         y: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+    },
+    /// Press, drag across intermediate frames, and release.
+    Drag {
+        from_element_id: Option<u64>,
+        from_label: Option<String>,
+        from_x: Option<f32>,
+        from_y: Option<f32>,
+        to_element_id: Option<u64>,
+        to_label: Option<String>,
+        to_x: Option<f32>,
+        to_y: Option<f32>,
+        dx: Option<f32>,
+        dy: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
     },
     /// Hover over an element by ID, label, or coordinates.
     Hover {
@@ -180,8 +231,12 @@ pub enum BatchAction {
     },
     /// Type a text string.
     TypeText { text: String },
-    /// Press a key.
-    PressKey { key: String },
+    /// Press a key with optional modifier keys.
+    PressKey {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modifiers: Option<Vec<String>>,
+    },
     /// Scroll the mouse wheel, optionally over an element or position.
     Scroll {
         dx: Option<i32>,
@@ -218,6 +273,21 @@ pub struct BatchParams {
     pub continue_on_error: Option<bool>,
 }
 
+struct DragRequest<'a> {
+    from_element_id: Option<u64>,
+    from_label: Option<&'a str>,
+    from_x: Option<f32>,
+    from_y: Option<f32>,
+    to_element_id: Option<u64>,
+    to_label: Option<&'a str>,
+    to_x: Option<f32>,
+    to_y: Option<f32>,
+    dx: Option<f32>,
+    dy: Option<f32>,
+    button: Option<&'a str>,
+    steps: Option<u32>,
+}
+
 enum BatchStepResult {
     Text(String),
     Image { base64: String, mime: &'static str },
@@ -227,6 +297,7 @@ enum BatchStepResult {
 fn batch_action_name(action: &BatchAction) -> &'static str {
     match action {
         BatchAction::Click { .. } => "click",
+        BatchAction::Drag { .. } => "drag",
         BatchAction::Hover { .. } => "hover",
         BatchAction::TypeText { .. } => "type_text",
         BatchAction::PressKey { .. } => "press_key",
@@ -236,6 +307,19 @@ fn batch_action_name(action: &BatchAction) -> &'static str {
         BatchAction::CheckContinuity { .. } => "check_continuity",
         BatchAction::ListElements {} => "list_elements",
         BatchAction::Sleep { .. } => "sleep",
+    }
+}
+
+fn parse_mouse_button(button: Option<&str>) -> Result<u8, String> {
+    match button.map(str::to_lowercase).as_deref() {
+        None | Some("left") => Ok(0),
+        Some("right") => Ok(1),
+        Some("middle") => Ok(2),
+        Some("back") => Ok(3),
+        Some("forward") => Ok(4),
+        Some(other) => Err(format!(
+            "unrecognized mouse button \"{other}\" (use \"left\", \"right\", or \"middle\")"
+        )),
     }
 }
 
@@ -400,7 +484,45 @@ impl LuminaMcpServer {
                 label,
                 x,
                 y,
-            } => match self.click_at(*element_id, label.as_deref(), *x, *y).await {
+                button,
+            } => match self
+                .click_at(*element_id, label.as_deref(), *x, *y, button.as_deref())
+                .await
+            {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
+            },
+
+            BatchAction::Drag {
+                from_element_id,
+                from_label,
+                from_x,
+                from_y,
+                to_element_id,
+                to_label,
+                to_x,
+                to_y,
+                dx,
+                dy,
+                button,
+                steps,
+            } => match self
+                .drag_from_to(DragRequest {
+                    from_element_id: *from_element_id,
+                    from_label: from_label.as_deref(),
+                    from_x: *from_x,
+                    from_y: *from_y,
+                    to_element_id: *to_element_id,
+                    to_label: to_label.as_deref(),
+                    to_x: *to_x,
+                    to_y: *to_y,
+                    dx: *dx,
+                    dy: *dy,
+                    button: button.as_deref(),
+                    steps: *steps,
+                })
+                .await
+            {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
@@ -420,10 +542,12 @@ impl LuminaMcpServer {
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::PressKey { key } => match self.press(key).await {
-                Ok(msg) => BatchStepResult::Text(msg),
-                Err(e) => BatchStepResult::Error(e),
-            },
+            BatchAction::PressKey { key, modifiers } => {
+                match self.press(key, modifiers.as_deref().unwrap_or(&[])).await {
+                    Ok(msg) => BatchStepResult::Text(msg),
+                    Err(e) => BatchStepResult::Error(e),
+                }
+            }
 
             BatchAction::Scroll {
                 dx,
@@ -544,13 +668,14 @@ impl LuminaMcpServer {
         if !matches!(
             interaction,
             BatchAction::Click { .. }
+                | BatchAction::Drag { .. }
                 | BatchAction::Hover { .. }
                 | BatchAction::TypeText { .. }
                 | BatchAction::PressKey { .. }
                 | BatchAction::Scroll { .. }
         ) {
             return Err(format!(
-                "check_continuity wraps one interaction (click, hover, type_text, press_key \
+                "check_continuity wraps one interaction (click, drag, hover, type_text, press_key \
                  or scroll), not {}",
                 batch_action_name(interaction)
             ));
@@ -605,12 +730,76 @@ impl LuminaMcpServer {
         label: Option<&str>,
         x: Option<f32>,
         y: Option<f32>,
+        button: Option<&str>,
     ) -> Result<String, String> {
+        let btn = parse_mouse_button(button)?;
         let (x, y) = self.resolve_point(element_id, label, x, y).await?;
-        self.inject(SyntheticInput::Click { x, y, button: 0 })
+        self.inject(SyntheticInput::Click { x, y, button: btn })
             .await
             .map_err(|e| format!("click failed: {e}"))?;
         Ok(format!("clicked at ({x:.0}, {y:.0})"))
+    }
+
+    async fn drag_from_to(&self, req: DragRequest<'_>) -> Result<String, String> {
+        let btn = parse_mouse_button(req.button)?;
+        let (x0, y0) = self
+            .resolve_point(req.from_element_id, req.from_label, req.from_x, req.from_y)
+            .await
+            .map_err(|e| format!("drag start: {e}"))?;
+        let has_to = req.to_element_id.is_some()
+            || req.to_label.is_some()
+            || req.to_x.is_some()
+            || req.to_y.is_some();
+        let (x1, y1) = if has_to {
+            self.resolve_point(req.to_element_id, req.to_label, req.to_x, req.to_y)
+                .await
+                .map_err(|e| format!("drag end: {e}"))?
+        } else if req.dx.is_some() || req.dy.is_some() {
+            (x0 + req.dx.unwrap_or(0.0), y0 + req.dy.unwrap_or(0.0))
+        } else {
+            return Err(
+                "drag end: specify to_element_id, to_label, to_x/to_y, or dx/dy".to_string(),
+            );
+        };
+        let steps = req.steps.unwrap_or(10).clamp(1, 60);
+
+        self.inject(SyntheticInput::PointerDown {
+            x: x0,
+            y: y0,
+            button: btn,
+        })
+        .await
+        .map_err(|e| format!("drag pointer down failed: {e}"))?;
+
+        let mut last = (x0, y0);
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let x = x0 + (x1 - x0) * t;
+            let y = y0 + (y1 - y0) * t;
+            if let Err(e) = self.inject(SyntheticInput::PointerMove { x, y }).await {
+                let _ = self
+                    .inject(SyntheticInput::PointerUp {
+                        x: last.0,
+                        y: last.1,
+                        button: btn,
+                    })
+                    .await;
+                return Err(format!("drag step {step}/{steps} failed: {e}"));
+            }
+            last = (x, y);
+        }
+
+        self.inject(SyntheticInput::PointerUp {
+            x: x1,
+            y: y1,
+            button: btn,
+        })
+        .await
+        .map_err(|e| format!("drag pointer up failed: {e}"))?;
+
+        Ok(format!(
+            "dragged from ({x0:.0}, {y0:.0}) to ({x1:.0}, {y1:.0}) in {steps} steps"
+        ))
     }
 
     async fn hover_at(
@@ -642,13 +831,18 @@ impl LuminaMcpServer {
         Ok(format!("typed \"{text}\""))
     }
 
-    async fn press(&self, key: &str) -> Result<String, String> {
+    async fn press(&self, key: &str, modifiers: &[String]) -> Result<String, String> {
         self.inject(SyntheticInput::KeyPress {
             key: key.to_string(),
+            modifiers: modifiers.to_vec(),
         })
         .await
         .map_err(|e| format!("key press failed: {e}"))?;
-        Ok(format!("pressed {key}"))
+        if modifiers.is_empty() {
+            Ok(format!("pressed {key}"))
+        } else {
+            Ok(format!("pressed {}+{key}", modifiers.join("+")))
+        }
     }
 
     async fn scroll_by(
@@ -720,6 +914,9 @@ fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String 
     }
     if node.expanded == Some(true) {
         s.push_str(" [expanded]");
+    }
+    if node.focused == Some(true) {
+        s.push_str(" [focused]");
     }
 
     s.push('\n');
@@ -983,7 +1180,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded), and bounds"
+        description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded/focused), and bounds"
     )]
     async fn list_elements(&self) -> String {
         if let Err(e) = self.ensure_connected().await {
@@ -1000,7 +1197,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Click on a UI element by element_id, label, or x/y (logical pixels in the window content area, as reported by list_elements). Returns after the app has dispatched the click and rendered a frame."
+        description = "Click on a UI element by element_id, label, or x/y (logical pixels in the window content area, as reported by list_elements). Optional button: \"left\" (default), \"right\", or \"middle\". Returns after the app has dispatched the click and rendered a frame."
     )]
     async fn click(&self, Parameters(params): Parameters<ClickParams>) -> String {
         match self
@@ -1009,7 +1206,34 @@ impl LuminaMcpServer {
                 params.label.as_deref(),
                 params.x,
                 params.y,
+                params.button.as_deref(),
             )
+            .await
+        {
+            Ok(msg) => capitalize(&msg),
+            Err(e) => capitalize(&e),
+        }
+    }
+
+    #[tool(
+        description = "Drag the pointer from a start point (from_element_id, from_label, or from_x/from_y) to an end point (to_element_id, to_label, to_x/to_y, or relative dx/dy) across rendered intermediate frames. Optional button (\"left\" default, \"right\", \"middle\") and steps (default 10)."
+    )]
+    async fn drag(&self, Parameters(params): Parameters<DragParams>) -> String {
+        match self
+            .drag_from_to(DragRequest {
+                from_element_id: params.from_element_id,
+                from_label: params.from_label.as_deref(),
+                from_x: params.from_x,
+                from_y: params.from_y,
+                to_element_id: params.to_element_id,
+                to_label: params.to_label.as_deref(),
+                to_x: params.to_x,
+                to_y: params.to_y,
+                dx: params.dx,
+                dy: params.dy,
+                button: params.button.as_deref(),
+                steps: params.steps,
+            })
             .await
         {
             Ok(msg) => capitalize(&msg),
@@ -1044,10 +1268,13 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Press a key: enter, tab, escape, space, backspace, delete, arrows, home/end/pageup/pagedown, f1-f12, or a single character"
+        description = "Press a key: enter, tab, escape, space, backspace, delete, arrows, home/end/pageup/pagedown, f1-f12, or a single character. Pass optional `modifiers` ([\"shift\", \"ctrl\", \"alt\", \"cmd\"/\"meta\"/\"super\", \"primary\"]) for shortcut chords like Cmd+Z or Cmd+Shift+Z."
     )]
     async fn press_key(&self, Parameters(params): Parameters<PressKeyParams>) -> String {
-        match self.press(&params.key).await {
+        match self
+            .press(&params.key, params.modifiers.as_deref().unwrap_or(&[]))
+            .await
+        {
             Ok(msg) => capitalize(&msg),
             Err(e) => capitalize(&e),
         }
@@ -1388,7 +1615,7 @@ impl ServerHandler for LuminaMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
-                 click, hover, type_text, press_key, scroll, resize, screenshot, \
+                 click, drag, hover, type_text, press_key, scroll, resize, screenshot, \
                  wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
                  get_tracing_snapshot, batch.",
         )
@@ -1458,7 +1685,66 @@ mod tests {
     fn deserialize_press_key() {
         let json = r#"{"action": "press_key", "key": "enter"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::PressKey { ref key } if key == "enter"));
+        assert!(matches!(
+            action,
+            BatchAction::PressKey {
+                ref key,
+                modifiers: None
+            } if key == "enter"
+        ));
+    }
+
+    #[test]
+    fn deserialize_press_key_with_modifiers() {
+        let json = r#"{"action": "press_key", "key": "z", "modifiers": ["cmd", "shift"]}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::PressKey {
+                ref key,
+                modifiers: Some(ref m)
+            } if key == "z" && m == &["cmd", "shift"]
+        ));
+    }
+
+    #[test]
+    fn deserialize_drag_with_delta() {
+        let json =
+            r#"{"action": "drag", "from_label": "Slider", "dx": 80.0, "dy": 0.0, "steps": 5}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::Drag {
+                from_label: Some(ref l),
+                dx: Some(80.0),
+                dy: Some(0.0),
+                steps: Some(5),
+                ..
+            } if l == "Slider"
+        ));
+    }
+
+    #[test]
+    fn format_tree_shows_focused_flag() {
+        let node = crate::protocol::WidgetSnapshot {
+            id: 7,
+            type_name: "TextField".into(),
+            label: Some("Name".into()),
+            bounds: [10.0, 20.0, 200.0, 32.0],
+            focused: Some(true),
+            ..Default::default()
+        };
+        let rendered = format_tree(&node, 0);
+        assert!(rendered.contains("[focused]"), "{rendered}");
+    }
+
+    #[test]
+    fn parse_mouse_button_variants() {
+        assert_eq!(parse_mouse_button(None).unwrap(), 0);
+        assert_eq!(parse_mouse_button(Some("LEFT")).unwrap(), 0);
+        assert_eq!(parse_mouse_button(Some("right")).unwrap(), 1);
+        assert_eq!(parse_mouse_button(Some("middle")).unwrap(), 2);
+        assert!(parse_mouse_button(Some("extra")).is_err());
     }
 
     #[test]
@@ -1593,7 +1879,10 @@ mod tests {
             BatchAction::ListElements {},
             BatchAction::WaitForIdle { timeout_ms: None },
             BatchAction::CheckContinuity {
-                interaction: Box::new(BatchAction::PressKey { key: "Tab".into() }),
+                interaction: Box::new(BatchAction::PressKey {
+                    key: "Tab".into(),
+                    modifiers: None,
+                }),
                 timeout_ms: None,
             },
         ] {
@@ -1730,8 +2019,26 @@ mod tests {
                     label: None,
                     x: None,
                     y: None,
+                    button: None,
                 },
                 "click",
+            ),
+            (
+                BatchAction::Drag {
+                    from_element_id: None,
+                    from_label: None,
+                    from_x: None,
+                    from_y: None,
+                    to_element_id: None,
+                    to_label: None,
+                    to_x: None,
+                    to_y: None,
+                    dx: Some(10.0),
+                    dy: Some(0.0),
+                    button: None,
+                    steps: None,
+                },
+                "drag",
             ),
             (
                 BatchAction::Hover {
@@ -1748,7 +2055,13 @@ mod tests {
                 },
                 "type_text",
             ),
-            (BatchAction::PressKey { key: String::new() }, "press_key"),
+            (
+                BatchAction::PressKey {
+                    key: String::new(),
+                    modifiers: None,
+                },
+                "press_key",
+            ),
             (
                 BatchAction::Scroll {
                     dx: None,
