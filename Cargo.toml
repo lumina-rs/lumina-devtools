@@ -93,7 +93,10 @@ debug = false
 # task that unwound would leave the MCP server running without it. This covers
 # the binaries built here; an app that links the crate keeps its own profile.
 [profile.release]
+lto = "fat"
+codegen-units = 1
 panic = "abort"
+strip = "symbols"
 
 [lints.rust]
 # `forbid`, not `deny`: no `#[allow]` inside the crate can lift it, and the
