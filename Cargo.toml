@@ -8,6 +8,15 @@ repository = "https://github.com/lumina-rs/lumina-devtools"
 keywords = ["ui", "lumina", "devtools", "inspector", "debugging"]
 categories = ["gui", "development-tools::debugging"]
 rust-version = "1.94"
+# Keep internal config, CI, agent instructions, and local docs out of the
+# published crates.io tarball.
+exclude = [
+    ".cargo/",
+    ".github/",
+    "CLAUDE.md",
+    "deny.toml",
+    "docs/",
+]
 
 [lib]
 name = "lumina_devtools"
