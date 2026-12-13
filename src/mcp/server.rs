@@ -175,6 +175,8 @@ pub struct CheckContinuityParams {
 pub struct FrameStatsParams {
     /// Number of frames to capture (default: 60).
     pub frame_count: Option<u32>,
+    /// Optional path to write the raw per-frame `WireFrameCapture` JSON array.
+    pub output_json_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -246,6 +248,17 @@ pub enum BatchAction {
         x: Option<f32>,
         y: Option<f32>,
     },
+    /// Resize the app window to a target content size in logical pixels.
+    /// Set `wait_for_settle` to `false` during live-resize profiling sweeps
+    /// to fire the resize request without waiting for the WM size to settle.
+    Resize {
+        width: f32,
+        height: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for_settle: Option<bool>,
+    },
     /// Take a screenshot (window only, no full_screen option).
     Screenshot {
         max_width: Option<u32>,
@@ -271,6 +284,13 @@ pub struct BatchParams {
     pub actions: Vec<BatchAction>,
     /// If true, continue executing remaining actions after an error (default: false).
     pub continue_on_error: Option<bool>,
+    /// If true, enable frame capture across the entire batch and append render
+    /// and CPU/GPU profiling statistics (p50/p95/p99) for every frame rendered
+    /// while the actions ran.
+    pub capture_frames: Option<bool>,
+    /// Optional path to write the raw captured `WireFrameCapture` JSON array
+    /// (implies `capture_frames = true`).
+    pub output_json_path: Option<String>,
 }
 
 struct DragRequest<'a> {
@@ -302,6 +322,7 @@ fn batch_action_name(action: &BatchAction) -> &'static str {
         BatchAction::TypeText { .. } => "type_text",
         BatchAction::PressKey { .. } => "press_key",
         BatchAction::Scroll { .. } => "scroll",
+        BatchAction::Resize { .. } => "resize",
         BatchAction::Screenshot { .. } => "screenshot",
         BatchAction::WaitForIdle { .. } => "wait_for_idle",
         BatchAction::CheckContinuity { .. } => "check_continuity",
@@ -564,6 +585,24 @@ impl LuminaMcpServer {
                 Err(e) => BatchStepResult::Error(e),
             },
 
+            BatchAction::Resize {
+                width,
+                height,
+                timeout_ms,
+                wait_for_settle,
+            } => match self
+                .resize_window(
+                    *width,
+                    *height,
+                    *timeout_ms,
+                    wait_for_settle.unwrap_or(true),
+                )
+                .await
+            {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
+            },
+
             BatchAction::Screenshot {
                 max_width,
                 quality,
@@ -631,6 +670,137 @@ fn idle_timeout(timeout_ms: Option<u64>) -> Duration {
 }
 
 impl LuminaMcpServer {
+    /// Requests a window content resize in logical pixels.
+    ///
+    /// When `wait_for_settle` is `true`, polls until the window manager settles
+    /// (at target or clamped). When `false`, dispatches the resize request and
+    /// returns immediately so live-resize sweeps can drive rapid intermediate
+    /// frames without 100ms polling stalls.
+    async fn resize_window(
+        &self,
+        w: f32,
+        h: f32,
+        timeout_ms: Option<u64>,
+        wait_for_settle: bool,
+    ) -> Result<String, String> {
+        if !w.is_finite()
+            || !h.is_finite()
+            || !(1.0..=16384.0).contains(&w)
+            || !(1.0..=16384.0).contains(&h)
+        {
+            return Err(format!(
+                "Invalid size {w}x{h}: width and height must be between 1 and 16384 logical pixels"
+            ));
+        }
+
+        self.ensure_connected().await?;
+        let client = self.ws_client.lock().await;
+        let Some(client) = client.as_ref() else {
+            return Err("Not connected".to_string());
+        };
+
+        if !wait_for_settle {
+            client
+                .send_command(crate::protocol::InspectorCommand::Resize {
+                    width: w,
+                    height: h,
+                })
+                .await
+                .map_err(|e| format!("Failed to send resize command: {e}"))?;
+            return Ok(format!("Requested resize to {w:.0}x{h:.0} logical px"));
+        }
+
+        let logical = |info: &ws_client::WindowInfo| {
+            (
+                info.content_width as f64 / info.scale_factor,
+                info.content_height as f64 / info.scale_factor,
+            )
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
+
+        let initial = client.get_window_info().await.ok().map(|i| logical(&i));
+
+        client
+            .send_command(crate::protocol::InspectorCommand::Resize {
+                width: w,
+                height: h,
+            })
+            .await
+            .map_err(|e| format!("Failed to send resize command: {e}"))?;
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(3000));
+        let start = tokio::time::Instant::now();
+        let mut prev: Option<(f64, f64)> = None;
+        let mut stable_polls = 0u32;
+
+        let outcome = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let info = match client.get_window_info().await {
+                Ok(info) => info,
+                Err(e) => {
+                    if start.elapsed() >= timeout {
+                        break Err(format!(
+                            "Window info unavailable while waiting for resize: {e}"
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let (lw, lh) = logical(&info);
+
+            match prev {
+                Some((pw, ph)) if close(lw, pw) && close(lh, ph) => stable_polls += 1,
+                _ => stable_polls = 0,
+            }
+            prev = Some((lw, lh));
+
+            let at_target = close(lw, w as f64) && close(lh, h as f64);
+
+            // Require consecutive matching readings even at the target: the
+            // window manager can revise a granted size asynchronously (e.g.
+            // macOS enforcing its minimum after initially reporting the
+            // requested size), and a single reading would report that lie.
+            if at_target && stable_polls >= 2 {
+                break Ok((lw, lh, true));
+            }
+
+            // Only treat a repeated reading as "settled away from target"
+            // once the size has moved off its initial value — otherwise the
+            // pre-resize size would be mistaken for a clamped result.
+            let moved = match initial {
+                Some((iw, ih)) => !(close(lw, iw) && close(lh, ih)),
+                None => true,
+            };
+            if !at_target && moved && stable_polls >= 3 {
+                break Ok((lw, lh, false));
+            }
+
+            if start.elapsed() >= timeout {
+                if moved || at_target {
+                    break Ok((lw, lh, at_target));
+                }
+                break Err(format!(
+                    "Window size did not change from {:.0}x{:.0} within {}ms — the request may have been \
+                     clamped to the current size (e.g. by min_inner_size) or ignored",
+                    lw,
+                    lh,
+                    timeout.as_millis()
+                ));
+            }
+        };
+
+        match outcome {
+            Ok((lw, lh, at_target)) if at_target => {
+                Ok(format!("Resized to {lw:.0}x{lh:.0} logical px"))
+            }
+            Ok((lw, lh, _)) => Ok(format!(
+                "Requested {w:.0}x{h:.0}, settled at {lw:.0}x{lh:.0} logical px (clamped by the window manager)"
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Polls widget snapshots until two in a row match, meaning the UI has
     /// settled, and returns how long that took.
     async fn wait_until_idle(&self, timeout: Duration) -> Result<Duration, String> {
@@ -961,9 +1131,47 @@ fn fmt_int(v: f32) -> String {
     }
 }
 
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn summarize_us(samples: &[f64]) -> (f64, f64, f64, f64, f64, f64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len() as f64;
+    let avg = sorted.iter().sum::<f64>() / n;
+    let min = sorted.first().copied().unwrap_or(0.0);
+    let max = sorted.last().copied().unwrap_or(0.0);
+    let p50 = percentile(&sorted, 0.50);
+    let p95 = percentile(&sorted, 0.95);
+    let p99 = percentile(&sorted, 0.99);
+    (p50, p95, p99, avg, min, max)
+}
+
+fn write_captures_json(
+    path: &str,
+    captures: &[crate::protocol::WireFrameCapture],
+) -> Result<usize, String> {
+    let json = serde_json::to_string(captures)
+        .map_err(|e| format!("failed to serialize frame captures: {e}"))?;
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory for {path}: {e}"))?;
+    }
+    std::fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write {path}: {e}"))?;
+    Ok(captures.len())
+}
+
 fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String {
     let n = captures.len() as f64;
     let avg_quads = captures.iter().map(|c| c.quad_count as f64).sum::<f64>() / n;
+    let max_quads = captures.iter().map(|c| c.quad_count).max().unwrap_or(0);
     let avg_text = captures
         .iter()
         .map(|c| c.text_region_count as f64)
@@ -992,7 +1200,7 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
     let mut s = format!(
         "Frame stats ({} frames captured):\n\
          \n  Draw calls:        avg={:.1}  min={}  max={}\
-         \n  Quads:             avg={:.1}\
+         \n  Quads:             avg={:.1}  max={}\
          \n  Text regions:      avg={:.1}\
          \n  Render targets:    avg={:.1}\n",
         captures.len(),
@@ -1000,19 +1208,131 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
         min_draws,
         max_draws,
         avg_quads,
+        max_quads,
         avg_text,
         avg_rt,
     );
 
+    // CPU & profiler telemetry (present when app built with `profiler`)
+    let profiles: Vec<&crate::protocol::WireFrameProfile> =
+        captures.iter().filter_map(|c| c.profile.as_ref()).collect();
+    if !profiles.is_empty() {
+        let walls: Vec<f64> = profiles.iter().map(|p| p.wall_time_us).collect();
+        let (p50, p95, p99, avg, min, max) = summarize_us(&walls);
+        s.push_str(&format!(
+            "\n  CPU frame time:    p50={p50:.0}us  p95={p95:.0}us  p99={p99:.0}us  avg={avg:.0}us  min={min:.0}us  max={max:.0}us\n"
+        ));
+
+        let pn = profiles.len() as f64;
+        let mut dmg_fracs: Vec<f64> = profiles
+            .iter()
+            .map(|p| p.damage_area_fraction as f64 * 100.0)
+            .collect();
+        dmg_fracs.sort_by(f64::total_cmp);
+        let avg_dmg = dmg_fracs.iter().sum::<f64>() / pn;
+        let p95_dmg = percentile(&dmg_fracs, 0.95);
+        let full_redraws = profiles
+            .iter()
+            .filter(|p| p.damage_area_fraction >= 0.999)
+            .count();
+        s.push_str(&format!(
+            "  Damage area:       avg={avg_dmg:.1}%  p95={p95_dmg:.1}%  full_redraws={full_redraws}/{}\n",
+            profiles.len(),
+        ));
+
+        let full_uploads = profiles
+            .iter()
+            .filter(|p| p.delta_upload.full_upload)
+            .count();
+        let avg_kb = profiles
+            .iter()
+            .map(|p| p.delta_upload.bytes_uploaded as f64)
+            .sum::<f64>()
+            / (pn * 1024.0);
+        let total_inst: u64 = profiles
+            .iter()
+            .map(|p| p.delta_upload.total_instances as u64)
+            .sum();
+        let dirty_inst: u64 = profiles
+            .iter()
+            .map(|p| p.delta_upload.dirty_instances as u64)
+            .sum();
+        let dirty_pct = if total_inst > 0 {
+            dirty_inst as f64 * 100.0 / total_inst as f64
+        } else {
+            0.0
+        };
+        s.push_str(&format!(
+            "  Delta upload:      dirty={dirty_pct:.1}%  avg={avg_kb:.1}KB/frame  full_uploads={full_uploads}/{}\n",
+            profiles.len(),
+        ));
+
+        let text_stats: Vec<&crate::protocol::WireTextCacheStats> = profiles
+            .iter()
+            .filter_map(|p| p.text_cache.as_ref())
+            .collect();
+        if !text_stats.is_empty() {
+            let hits: u64 = text_stats.iter().map(|t| t.hits).sum();
+            let misses: u64 = text_stats.iter().map(|t| t.misses).sum();
+            let stale: u64 = text_stats.iter().map(|t| t.stale_misses).sum();
+            let max_entries = text_stats.iter().map(|t| t.entries).max().unwrap_or(0);
+            let total = hits + misses;
+            let hit_pct = if total > 0 {
+                hits as f64 * 100.0 / total as f64
+            } else {
+                100.0
+            };
+            s.push_str(&format!(
+                "  Text cache:        hit_rate={hit_pct:.1}%  hits={hits}  misses={misses} (stale={stale})  max_entries={max_entries}\n"
+            ));
+        }
+
+        // Aggregate per-phase CPU spans in first-seen label order.
+        let mut phase_order: Vec<String> = Vec::new();
+        let mut phase_samples: std::collections::HashMap<String, Vec<f64>> =
+            std::collections::HashMap::new();
+        for prof in &profiles {
+            // Sum repeated spans with the same label within a single frame so
+            // per-frame totals are compared cleanly across frames.
+            let mut per_frame: std::collections::HashMap<&str, f64> =
+                std::collections::HashMap::new();
+            for span in &prof.cpu_phases {
+                if !phase_samples.contains_key(&span.label) {
+                    phase_order.push(span.label.clone());
+                    phase_samples.insert(span.label.clone(), Vec::new());
+                }
+                *per_frame.entry(span.label.as_str()).or_insert(0.0) += span.duration_us;
+            }
+            for (label, total_us) in per_frame {
+                if let Some(vec) = phase_samples.get_mut(label) {
+                    vec.push(total_us);
+                }
+            }
+        }
+        if !phase_order.is_empty() {
+            s.push_str("\nCPU phases (across captured frames):\n");
+            for label in &phase_order {
+                if let Some(samples) = phase_samples.get(label) {
+                    let (p50, p95, _, avg, _, max) = summarize_us(samples);
+                    s.push_str(&format!(
+                        "  {:<28} n={:<4} p50={:>6.0}us  p95={:>6.0}us  avg={:>6.0}us  max={:>6.0}us\n",
+                        label,
+                        samples.len(),
+                        p50,
+                        p95,
+                        avg,
+                        max,
+                    ));
+                }
+            }
+        }
+    }
+
     // GPU timing summary
     if !gpu_totals.is_empty() {
-        let gpu_n = gpu_totals.len() as f64;
-        let avg_gpu = gpu_totals.iter().sum::<f64>() / gpu_n;
-        let min_gpu = gpu_totals.iter().cloned().reduce(f64::min).unwrap_or(0.0);
-        let max_gpu = gpu_totals.iter().cloned().reduce(f64::max).unwrap_or(0.0);
+        let (p50, p95, p99, avg, min, max) = summarize_us(&gpu_totals);
         s.push_str(&format!(
-            "\n  GPU frame time:    avg={:.0}us  min={:.0}us  max={:.0}us\n",
-            avg_gpu, min_gpu, max_gpu,
+            "\n  GPU frame time:    p50={p50:.0}us  p95={p95:.0}us  p99={p99:.0}us  avg={avg:.0}us  min={min:.0}us  max={max:.0}us\n",
         ));
     }
 
@@ -1332,7 +1652,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Capture render frame statistics. Returns avg/min/max draw calls, quad counts, and phase durations"
+        description = "Capture render frame statistics. Returns draw calls, quad counts, CPU/GPU p50/p95/p99 timings, CPU phase breakdowns, damage area, and cache stats (when the app is built with `profiler`)."
     )]
     async fn get_frame_stats(&self, Parameters(params): Parameters<FrameStatsParams>) -> String {
         if let Err(e) = self.ensure_connected().await {
@@ -1350,7 +1670,16 @@ impl LuminaMcpServer {
             Ok(captures) if captures.is_empty() => {
                 "No frame captures received (is the app sending them?)".to_string()
             }
-            Ok(captures) => format_frame_stats(&captures),
+            Ok(captures) => {
+                let mut report = format_frame_stats(&captures);
+                if let Some(ref path) = params.output_json_path {
+                    match write_captures_json(path, &captures) {
+                        Ok(n) => report.push_str(&format!("\nWrote {n} raw captures to {path}\n")),
+                        Err(e) => report.push_str(&format!("\nWarning: {e}\n")),
+                    }
+                }
+                report
+            }
             Err(e) => format!("Frame capture error: {e}"),
         }
     }
@@ -1423,118 +1752,11 @@ impl LuminaMcpServer {
         description = "Resize the app window to a target content size in logical pixels (desktop only — the devtools server does not run on wasm). This is a request to the windowing system: the window manager may clamp it (minimum window size, display bounds), so the reported size is the actual resulting content size, which can differ from the target. A clamped resize is a normal outcome, not an error."
     )]
     async fn resize(&self, Parameters(params): Parameters<ResizeParams>) -> String {
-        let (w, h) = (params.width, params.height);
-        if !w.is_finite()
-            || !h.is_finite()
-            || !(1.0..=16384.0).contains(&w)
-            || !(1.0..=16384.0).contains(&h)
-        {
-            return format!(
-                "Invalid size {w}x{h}: width and height must be between 1 and 16384 logical pixels"
-            );
-        }
-
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
-        }
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
-        };
-
-        let logical = |info: &ws_client::WindowInfo| {
-            (
-                info.content_width as f64 / info.scale_factor,
-                info.content_height as f64 / info.scale_factor,
-            )
-        };
-        let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
-
-        let initial = client.get_window_info().await.ok().map(|i| logical(&i));
-
-        if let Err(e) = client
-            .send_command(crate::protocol::InspectorCommand::Resize {
-                width: w,
-                height: h,
-            })
+        match self
+            .resize_window(params.width, params.height, params.timeout_ms, true)
             .await
         {
-            return format!("Failed to send resize command: {e}");
-        }
-
-        // request_inner_size is a request: window managers clamp it and may
-        // apply it asynchronously. Poll until the size settles — at the
-        // target, or stably away from it — and report what actually happened.
-        let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(3000));
-        let start = tokio::time::Instant::now();
-        let mut prev: Option<(f64, f64)> = None;
-        let mut stable_polls = 0u32;
-
-        let outcome = loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let info = match client.get_window_info().await {
-                Ok(info) => info,
-                Err(e) => {
-                    if start.elapsed() >= timeout {
-                        break Err(format!(
-                            "Window info unavailable while waiting for resize: {e}"
-                        ));
-                    }
-                    continue;
-                }
-            };
-            let (lw, lh) = logical(&info);
-
-            match prev {
-                Some((pw, ph)) if close(lw, pw) && close(lh, ph) => stable_polls += 1,
-                _ => stable_polls = 0,
-            }
-            prev = Some((lw, lh));
-
-            let at_target = close(lw, w as f64) && close(lh, h as f64);
-
-            // Require consecutive matching readings even at the target: the
-            // window manager can revise a granted size asynchronously (e.g.
-            // macOS enforcing its minimum after initially reporting the
-            // requested size), and a single reading would report that lie.
-            if at_target && stable_polls >= 2 {
-                break Ok((lw, lh, true));
-            }
-
-            // Only treat a repeated reading as "settled away from target"
-            // once the size has moved off its initial value — otherwise the
-            // pre-resize size would be mistaken for a clamped result.
-            let moved = match initial {
-                Some((iw, ih)) => !(close(lw, iw) && close(lh, ih)),
-                None => true,
-            };
-            if !at_target && moved && stable_polls >= 3 {
-                break Ok((lw, lh, false));
-            }
-
-            if start.elapsed() >= timeout {
-                if moved || at_target {
-                    break Ok((lw, lh, at_target));
-                }
-                break Err(format!(
-                    "Window size did not change from {:.0}x{:.0} within {}ms — the request may have been \
-                     clamped to the current size (e.g. by min_inner_size) or ignored",
-                    lw,
-                    lh,
-                    timeout.as_millis()
-                ));
-            }
-        };
-
-        match outcome {
-            Ok((lw, lh, at_target)) if at_target => {
-                format!("Resized to {lw:.0}x{lh:.0} logical px")
-            }
-            Ok((lw, lh, _)) => format!(
-                "Requested {w:.0}x{h:.0}, settled at {lw:.0}x{lh:.0} logical px (clamped by the window manager)"
-            ),
-            Err(e) => e,
+            Ok(msg) | Err(msg) => msg,
         }
     }
 
@@ -1563,7 +1785,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Execute a sequence of actions without round-tripping to the agent between steps. Actions run in order. Returns results for each action. Stops on first error unless continue_on_error is true."
+        description = "Execute a sequence of actions without round-tripping to the agent between steps. Actions run in order. Returns results for each action. Stops on first error unless continue_on_error is true. Set `capture_frames: true` (or `output_json_path`) to record every rendered frame's CPU/GPU profiling metrics during the batch."
     )]
     async fn batch(
         &self,
@@ -1575,6 +1797,32 @@ impl LuminaMcpServer {
                 "No actions provided",
             )]));
         }
+
+        let want_capture =
+            params.capture_frames.unwrap_or(false) || params.output_json_path.is_some();
+        let mut capture_rx = if want_capture {
+            if let Err(e) = self.ensure_connected().await {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Failed to connect before frame capture: {e}"
+                ))]));
+            }
+            let client = self.ws_client.lock().await;
+            let Some(client) = client.as_ref() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Not connected",
+                )]));
+            };
+            match client.start_frame_capture().await {
+                Ok(rx) => Some(rx),
+                Err(e) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Failed to start frame capture: {e}"
+                    ))]));
+                }
+            }
+        } else {
+            None
+        };
 
         let continue_on_err = params.continue_on_error.unwrap_or(false);
         let mut contents: Vec<ContentBlock> = Vec::new();
@@ -1599,6 +1847,33 @@ impl LuminaMcpServer {
                         break;
                     }
                 }
+            }
+        }
+
+        if let Some(ref mut rx) = capture_rx {
+            {
+                let client = self.ws_client.lock().await;
+                if let Some(client) = client.as_ref() {
+                    let _ = client.stop_frame_capture().await;
+                }
+            }
+            let mut captures = Vec::new();
+            while let Ok(fc) = rx.try_recv() {
+                captures.push(fc);
+            }
+            if captures.is_empty() {
+                contents.push(ContentBlock::text(
+                    "Frame capture: no frames received during batch".to_string(),
+                ));
+            } else {
+                let mut report = format_frame_stats(&captures);
+                if let Some(ref path) = params.output_json_path {
+                    match write_captures_json(path, &captures) {
+                        Ok(n) => report.push_str(&format!("\nWrote {n} raw captures to {path}\n")),
+                        Err(e) => report.push_str(&format!("\nWarning: {e}\n")),
+                    }
+                }
+                contents.push(ContentBlock::text(report));
             }
         }
 
@@ -2074,6 +2349,15 @@ mod tests {
                 "scroll",
             ),
             (
+                BatchAction::Resize {
+                    width: 1280.0,
+                    height: 800.0,
+                    timeout_ms: None,
+                    wait_for_settle: None,
+                },
+                "resize",
+            ),
+            (
                 BatchAction::Screenshot {
                     max_width: None,
                     quality: None,
@@ -2103,5 +2387,86 @@ mod tests {
                 "serde tag mismatch for {expected_name}: {json}"
             );
         }
+    }
+
+    #[test]
+    fn deserialize_resize_action_variants() {
+        let json =
+            r#"{"action": "resize", "width": 1024, "height": 768, "wait_for_settle": false}"#;
+        let action: BatchAction = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::Resize {
+                width,
+                height,
+                timeout_ms: None,
+                wait_for_settle: Some(false),
+            } if (width - 1024.0).abs() < 1e-3 && (height - 768.0).abs() < 1e-3
+        ));
+    }
+
+    #[test]
+    fn format_frame_stats_includes_profile_percentiles_and_phases() {
+        use crate::protocol::{
+            WireCapturePhase, WireCpuSpan, WireDeltaUploadStats, WireFrameCapture,
+            WireFrameProfile, WireTextCacheStats,
+        };
+
+        let make = |n: u64, wall_us: f64, layout_us: f64, dmg: f32| WireFrameCapture {
+            frame_number: n,
+            phases: vec![WireCapturePhase {
+                name: "scene".into(),
+                draw_calls: 4,
+                instances: 200,
+                render_target_size: (1280, 800),
+                gpu_us: None,
+            }],
+            quad_count: 200,
+            text_region_count: 24,
+            render_target_count: 1,
+            gpu_timing: None,
+            profile: Some(WireFrameProfile {
+                wall_time_us: wall_us,
+                cpu_phases: vec![
+                    WireCpuSpan {
+                        label: "app:rebuild".into(),
+                        duration_us: 100.0,
+                    },
+                    WireCpuSpan {
+                        label: "app:layout".into(),
+                        duration_us: layout_us,
+                    },
+                ],
+                damage_region_count: 1,
+                damage_area_fraction: dmg,
+                delta_upload: WireDeltaUploadStats {
+                    total_instances: 200,
+                    dirty_instances: 20,
+                    bytes_uploaded: 2048,
+                    full_upload: false,
+                },
+                text_cache: Some(WireTextCacheStats {
+                    hits: 90,
+                    misses: 10,
+                    stale_misses: 0,
+                    entries: 100,
+                }),
+            }),
+        };
+
+        let captures = vec![
+            make(1, 1000.0, 200.0, 0.1),
+            make(2, 2000.0, 400.0, 0.2),
+            make(3, 8000.0, 1500.0, 1.0),
+        ];
+        let report = format_frame_stats(&captures);
+        assert!(report.contains("CPU frame time:"));
+        assert!(report.contains("p50=2000us"));
+        assert!(report.contains("p95=8000us"));
+        assert!(report.contains("Damage area:"));
+        assert!(report.contains("full_redraws=1/3"));
+        assert!(report.contains("Text cache:"));
+        assert!(report.contains("hit_rate=90.0%"));
+        assert!(report.contains("app:layout"));
     }
 }

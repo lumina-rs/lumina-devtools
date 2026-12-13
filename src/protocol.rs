@@ -78,10 +78,58 @@ pub struct WireFrameCapture {
     pub render_target_count: u32,
     /// GPU timing from the previous frame (one frame delayed to avoid stalls).
     ///
-    /// Present when the `gpu-profiling` feature is enabled on lumina and the
+    /// Present when the `gpu-profiler` feature is enabled on lumina and the
     /// device supports `TIMESTAMP_QUERY`. `None` on first frame or when unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timing: Option<WireGpuFrameTiming>,
+    /// CPU frame wall time, phase spans, damage tracking, buffer upload, and
+    /// text cache telemetry. Present when the app is built with `profiler`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<WireFrameProfile>,
+}
+
+/// Per-frame CPU, damage, upload, and text-cache profiling metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireFrameProfile {
+    /// Total CPU wall-clock time for the frame in microseconds (excluding vsync wait).
+    pub wall_time_us: f64,
+    /// Named CPU phase timings recorded during the frame (`app:rebuild`, `app:tick`,
+    /// `app:layout`, and compositor phases).
+    pub cpu_phases: Vec<WireCpuSpan>,
+    /// Number of damaged regions this frame.
+    pub damage_region_count: u32,
+    /// Fraction of the viewport damaged (`0.0..=1.0`).
+    pub damage_area_fraction: f32,
+    /// Delta buffer upload statistics for this frame.
+    pub delta_upload: WireDeltaUploadStats,
+    /// Text instance cache statistics for this frame, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_cache: Option<WireTextCacheStats>,
+}
+
+/// One named CPU phase span within a frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCpuSpan {
+    pub label: String,
+    pub duration_us: f64,
+}
+
+/// Buffer delta-upload statistics for a single frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireDeltaUploadStats {
+    pub total_instances: u32,
+    pub dirty_instances: u32,
+    pub bytes_uploaded: u64,
+    pub full_upload: bool,
+}
+
+/// Text instance cache hit/miss counters for a single frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireTextCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub stale_misses: u64,
+    pub entries: usize,
 }
 
 /// A single render phase within a frame capture.
@@ -397,6 +445,49 @@ impl From<LuminaCommand> for InspectorCommand {
 // Frame capture conversions
 // =============================================================================
 
+impl WireFrameCapture {
+    /// Builds a wire frame capture from a compositor [`lumina::FrameCapture`]
+    /// and an optional [`lumina::FrameProfile`] from the same frame.
+    pub fn from_capture_and_profile(
+        fc: lumina::FrameCapture,
+        profile: Option<&lumina::FrameProfile>,
+    ) -> Self {
+        let mut wire = Self::from(fc);
+        wire.profile = profile.map(WireFrameProfile::from);
+        wire
+    }
+}
+
+impl From<&lumina::FrameProfile> for WireFrameProfile {
+    fn from(fp: &lumina::FrameProfile) -> Self {
+        Self {
+            wall_time_us: fp.wall_time_us,
+            cpu_phases: fp
+                .cpu_phases
+                .iter()
+                .map(|s| WireCpuSpan {
+                    label: s.label.to_string(),
+                    duration_us: s.duration_us,
+                })
+                .collect(),
+            damage_region_count: fp.damage_region_count,
+            damage_area_fraction: fp.damage_area_fraction,
+            delta_upload: WireDeltaUploadStats {
+                total_instances: fp.delta_upload.total_instances,
+                dirty_instances: fp.delta_upload.dirty_instances,
+                bytes_uploaded: fp.delta_upload.bytes_uploaded,
+                full_upload: fp.delta_upload.full_upload,
+            },
+            text_cache: fp.text_cache.as_ref().map(|tc| WireTextCacheStats {
+                hits: tc.hits,
+                misses: tc.misses,
+                stale_misses: tc.stale_misses,
+                entries: tc.entries,
+            }),
+        }
+    }
+}
+
 impl From<lumina::FrameCapture> for WireFrameCapture {
     fn from(fc: lumina::FrameCapture) -> Self {
         let gpu_timing = fc.gpu_timing.map(|t| WireGpuFrameTiming {
@@ -418,6 +509,7 @@ impl From<lumina::FrameCapture> for WireFrameCapture {
             text_region_count: fc.text_region_count,
             render_target_count: fc.render_target_count,
             gpu_timing,
+            profile: None,
         }
     }
 }
@@ -834,10 +926,12 @@ mod tests {
             text_region_count: 15,
             render_target_count: 3,
             gpu_timing: None,
+            profile: None,
         };
         let msg = ProtocolMessage::FrameCapture(capture);
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"FrameCapture\""));
+        assert!(!json.contains("\"profile\""));
 
         let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
         match deserialized {
@@ -845,6 +939,60 @@ mod tests {
                 assert_eq!(fc.frame_number, 42);
                 assert_eq!(fc.phases.len(), 1);
                 assert_eq!(fc.phases[0].draw_calls, 5);
+                assert!(fc.profile.is_none());
+            }
+            _ => panic!("expected FrameCapture"),
+        }
+    }
+
+    #[test]
+    fn wire_frame_capture_with_profile_round_trips_json() {
+        let capture = WireFrameCapture {
+            frame_number: 7,
+            phases: vec![],
+            quad_count: 40,
+            text_region_count: 6,
+            render_target_count: 2,
+            gpu_timing: None,
+            profile: Some(WireFrameProfile {
+                wall_time_us: 3250.5,
+                cpu_phases: vec![
+                    WireCpuSpan {
+                        label: "app:rebuild".into(),
+                        duration_us: 420.0,
+                    },
+                    WireCpuSpan {
+                        label: "app:layout".into(),
+                        duration_us: 810.0,
+                    },
+                ],
+                damage_region_count: 2,
+                damage_area_fraction: 0.25,
+                delta_upload: WireDeltaUploadStats {
+                    total_instances: 120,
+                    dirty_instances: 12,
+                    bytes_uploaded: 816,
+                    full_upload: false,
+                },
+                text_cache: Some(WireTextCacheStats {
+                    hits: 50,
+                    misses: 2,
+                    stale_misses: 0,
+                    entries: 64,
+                }),
+            }),
+        };
+        let json = serde_json::to_string(&ProtocolMessage::FrameCapture(capture)).unwrap();
+        let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            ProtocolMessage::FrameCapture(fc) => {
+                let prof = fc.profile.expect("profile should round-trip");
+                assert!((prof.wall_time_us - 3250.5).abs() < 1e-6);
+                assert_eq!(prof.cpu_phases.len(), 2);
+                assert_eq!(prof.damage_region_count, 2);
+                assert!((prof.damage_area_fraction - 0.25).abs() < 1e-6);
+                assert_eq!(prof.delta_upload.dirty_instances, 12);
+                assert_eq!(prof.text_cache.unwrap().hits, 50);
             }
             _ => panic!("expected FrameCapture"),
         }

@@ -560,15 +560,27 @@ impl DevToolsServer {
     /// Broadcasts a frame capture to all connected clients.
     ///
     /// Only sends if frame capture streaming has been enabled (via the
-    /// `EnableFrameCapture` command). Uses latest-wins semantics — the
-    /// most recent capture replaces any pending unsent data.
+    /// `EnableFrameCapture` command).
     pub fn broadcast_frame_capture(&self, capture: &lumina::FrameCapture) {
+        self.broadcast_frame_capture_with_profile(capture, None);
+    }
+
+    /// Broadcasts a frame capture with its accompanying CPU/damage/cache
+    /// [`lumina::FrameProfile`] to all connected clients.
+    ///
+    /// Only sends if frame capture streaming has been enabled (via the
+    /// `EnableFrameCapture` command).
+    pub fn broadcast_frame_capture_with_profile(
+        &self,
+        capture: &lumina::FrameCapture,
+        profile: Option<&lumina::FrameProfile>,
+    ) {
         if !self.frame_capture_enabled.load(Ordering::Relaxed) {
             return;
         }
         let Some(tx) = &self.outbound_tx else { return };
 
-        let wire: WireFrameCapture = capture.clone().into();
+        let wire = WireFrameCapture::from_capture_and_profile(capture.clone(), profile);
         let msg = ProtocolMessage::FrameCapture(wire);
         match serde_json::to_string(&msg) {
             Ok(json) => {

@@ -49,7 +49,8 @@ pub mod mcp;
 
 // Re-export protocol types at crate root for convenience
 pub use protocol::{
-    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
+    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireCpuSpan,
+    WireDeltaUploadStats, WireFrameCapture, WireFrameProfile, WireTextCacheStats,
 };
 pub use tracing_forwarder::TracingForwarder;
 

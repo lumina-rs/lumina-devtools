@@ -442,6 +442,42 @@ impl DevToolsClient {
         Ok(())
     }
 
+    /// Starts streaming frame captures from the connected app and returns a
+    /// receiver that yields every captured frame until
+    /// [`stop_frame_capture`](Self::stop_frame_capture) is called.
+    pub async fn start_frame_capture(
+        &self,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<WireFrameCapture>, ClientError> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut state = self.state.lock().await;
+            state.frame_capture_tx = Some(tx);
+        }
+
+        if let Err(e) = self
+            .send_command(InspectorCommand::EnableFrameCapture)
+            .await
+        {
+            let mut state = self.state.lock().await;
+            state.frame_capture_tx = None;
+            return Err(e);
+        }
+
+        Ok(rx)
+    }
+
+    /// Stops streaming frame captures and drops the client-side sender.
+    pub async fn stop_frame_capture(&self) -> Result<(), ClientError> {
+        let res = self
+            .send_command(InspectorCommand::DisableFrameCapture)
+            .await;
+        {
+            let mut state = self.state.lock().await;
+            state.frame_capture_tx = None;
+        }
+        res
+    }
+
     /// Captures `count` frames of render statistics.
     ///
     /// Sends `EnableFrameCapture`, collects the requested number of captures,
@@ -451,15 +487,7 @@ impl DevToolsClient {
         count: u32,
         timeout: std::time::Duration,
     ) -> Result<Vec<WireFrameCapture>, ClientError> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-
-        {
-            let mut state = self.state.lock().await;
-            state.frame_capture_tx = Some(tx);
-        }
-
-        self.send_command(InspectorCommand::EnableFrameCapture)
-            .await?;
+        let mut rx = self.start_frame_capture().await?;
 
         let mut captures = Vec::with_capacity(count as usize);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -472,13 +500,7 @@ impl DevToolsClient {
             }
         }
 
-        self.send_command(InspectorCommand::DisableFrameCapture)
-            .await?;
-
-        {
-            let mut state = self.state.lock().await;
-            state.frame_capture_tx = None;
-        }
+        self.stop_frame_capture().await?;
 
         Ok(captures)
     }
