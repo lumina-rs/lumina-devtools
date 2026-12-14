@@ -13,7 +13,7 @@ rust-version = "1.94"
 exclude = [
     ".cargo/",
     ".github/",
-    "CLAUDE.md",
+    "AGENTS.md",
     "deny.toml",
     "docs/",
 ]
