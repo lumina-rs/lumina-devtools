@@ -28,7 +28,7 @@
 //! use lumina_devtools::wasm_bridge;
 //!
 //! // After layout, push the current snapshot:
-//! let snapshot = view_tree.snapshot().into();
+//! let snapshot = view_tree.snapshot();
 //! wasm_bridge::update_snapshot(&snapshot);
 //!
 //! // In your event loop, drain commands from JS:

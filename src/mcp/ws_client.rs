@@ -244,89 +244,103 @@ impl DevToolsClient {
         })
     }
 
+    /// Sends `cmd` and waits up to [`REPLY_TIMEOUT`] for a reply registered on
+    /// `ClientState`, clearing the slot if sending fails or the wait times out.
+    async fn request_reply<T>(
+        &self,
+        cmd: InspectorCommand,
+        register: impl FnOnce(&mut ClientState, oneshot::Sender<T>),
+        clear: impl FnOnce(&mut ClientState),
+        on_timeout: impl FnOnce(&ClientState) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        self.request_reply_with_timeout(cmd, REPLY_TIMEOUT, register, clear, on_timeout)
+            .await
+    }
+
+    async fn request_reply_with_timeout<T>(
+        &self,
+        cmd: InspectorCommand,
+        timeout: Duration,
+        register: impl FnOnce(&mut ClientState, oneshot::Sender<T>),
+        clear: impl FnOnce(&mut ClientState),
+        on_timeout: impl FnOnce(&ClientState) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        register(&mut *self.state.lock().await, tx);
+
+        if let Err(e) = self.send_command(cmd).await {
+            clear(&mut *self.state.lock().await);
+            return Err(e);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
+            Err(_) => {
+                let mut state = self.state.lock().await;
+                clear(&mut state);
+                on_timeout(&state)
+            }
+        }
+    }
+
     /// Replays input into the app and waits until it has been dispatched
     /// and a frame rendered, so a following snapshot reflects its effect.
     pub async fn inject_input(&self, input: SyntheticInput) -> Result<(), ClientError> {
         let seq = self.next_input_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().await.pending_input.insert(seq, tx);
-
-        if let Err(e) = self
-            .send_command(InspectorCommand::InjectInput { seq, input })
-            .await
-        {
-            self.state.lock().await.pending_input.remove(&seq);
-            return Err(e);
-        }
-
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(reason))) => Err(ClientError::InputRejected(reason)),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => {
-                self.state.lock().await.pending_input.remove(&seq);
+        self.request_reply(
+            InspectorCommand::InjectInput { seq, input },
+            |s, tx| {
+                s.pending_input.insert(seq, tx);
+            },
+            |s| {
+                s.pending_input.remove(&seq);
+            },
+            |_| {
                 Err(ClientError::ReceiveFailed(
                     "the app did not acknowledge the input — its frame loop must call \
                      DevToolsServer::drain_input and dispatch what it returns"
                         .into(),
                 ))
-            }
-        }
+            },
+        )
+        .await?
+        .map_err(ClientError::InputRejected)
     }
 
     /// Starts a continuity recording and waits until the app has sampled its
     /// baseline frame, so input sent afterwards lands in a later frame.
     pub async fn start_continuity(&self) -> Result<(), ClientError> {
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().await.pending_continuity_start = Some(tx);
-
-        if let Err(e) = self
-            .send_command(InspectorCommand::StartContinuityRecording)
-            .await
-        {
-            self.state.lock().await.pending_continuity_start = None;
-            return Err(e);
-        }
-
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => {
-                self.state.lock().await.pending_continuity_start = None;
+        self.request_reply(
+            InspectorCommand::StartContinuityRecording,
+            |s, tx| s.pending_continuity_start = Some(tx),
+            |s| s.pending_continuity_start = None,
+            |_| {
                 Err(ClientError::ReceiveFailed(
                     "the app did not start a continuity recording — its frame loop must \
                      call DevToolsServer::tick after rendering"
                         .into(),
                 ))
-            }
-        }
+            },
+        )
+        .await
     }
 
     /// Stops the running continuity recording after the app's next frame and
     /// returns what it found.
     pub async fn stop_continuity(&self) -> Result<ContinuityReport, ClientError> {
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().await.pending_continuity_report = Some(tx);
-
-        if let Err(e) = self
-            .send_command(InspectorCommand::StopContinuityRecording)
-            .await
-        {
-            self.state.lock().await.pending_continuity_report = None;
-            return Err(e);
-        }
-
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(Ok(report))) => Ok(report),
-            Ok(Ok(Err(reason))) => Err(ClientError::ContinuityFailed(reason)),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => {
-                self.state.lock().await.pending_continuity_report = None;
+        self.request_reply(
+            InspectorCommand::StopContinuityRecording,
+            |s, tx| s.pending_continuity_report = Some(tx),
+            |s| s.pending_continuity_report = None,
+            |_| {
                 Err(ClientError::ReceiveFailed(
                     "continuity report timed out".into(),
                 ))
-            }
-        }
+            },
+        )
+        .await?
+        .map_err(ClientError::ContinuityFailed)
     }
 
     /// Asks the app for a PNG of its next presented frame.
@@ -335,81 +349,44 @@ impl DevToolsClient {
     /// wherever the app renders — Wayland included — and shows exactly the
     /// window content, without decorations or overlapping windows.
     pub async fn capture_screenshot(&self) -> Result<Vec<u8>, ClientError> {
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().await.pending_screenshot = Some(tx);
-
-        if let Err(e) = self.send_command(InspectorCommand::CaptureScreenshot).await {
-            self.state.lock().await.pending_screenshot = None;
-            return Err(e);
-        }
-
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(Ok(png))) => Ok(png),
-            Ok(Ok(Err(reason))) => Err(ClientError::ScreenshotFailed(reason)),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => {
-                self.state.lock().await.pending_screenshot = None;
+        self.request_reply(
+            InspectorCommand::CaptureScreenshot,
+            |s, tx| s.pending_screenshot = Some(tx),
+            |s| s.pending_screenshot = None,
+            |_| {
                 Err(ClientError::ReceiveFailed(
                     "screenshot request timed out".into(),
                 ))
-            }
-        }
+            },
+        )
+        .await?
+        .map_err(ClientError::ScreenshotFailed)
     }
 
     /// Requests a fresh snapshot from the app and waits for it.
     pub async fn request_snapshot(&self) -> Result<WidgetSnapshot, ClientError> {
-        let (tx, rx) = oneshot::channel();
-
-        {
-            let mut state = self.state.lock().await;
-            state.pending_snapshot = Some(tx);
-        }
-
-        // Send RequestSnapshot command
-        let cmd = ProtocolMessage::Command(InspectorCommand::RequestSnapshot);
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
-        self.cmd_tx
-            .send(json)
-            .await
-            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
-
-        // Wait for snapshot response (with timeout)
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => {
-                // Timeout — check if we have a cached snapshot
-                let state = self.state.lock().await;
-                state.snapshot.clone().ok_or(ClientError::NoSnapshot)
-            }
-        }
+        self.request_reply(
+            InspectorCommand::RequestSnapshot,
+            |s, tx| s.pending_snapshot = Some(tx),
+            |s| s.pending_snapshot = None,
+            |s| s.snapshot.clone().ok_or(ClientError::NoSnapshot),
+        )
+        .await
     }
 
     /// Requests the window's content origin and size from the running app.
     pub async fn get_window_info(&self) -> Result<WindowInfo, ClientError> {
-        let (tx, rx) = oneshot::channel();
-
-        {
-            let mut state = self.state.lock().await;
-            state.pending_window_info = Some(tx);
-        }
-
-        let cmd = ProtocolMessage::Command(InspectorCommand::RequestWindowInfo);
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| ClientError::SendFailed(e.to_string()))?;
-        self.cmd_tx
-            .send(json)
-            .await
-            .map_err(|e| ClientError::SendFailed(e.to_string()))?;
-
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(info)) => Ok(info),
-            Ok(Err(_)) => Err(ClientError::ReceiveFailed("channel closed".into())),
-            Err(_) => Err(ClientError::ReceiveFailed(
-                "window info request timed out".into(),
-            )),
-        }
+        self.request_reply(
+            InspectorCommand::RequestWindowInfo,
+            |s, tx| s.pending_window_info = Some(tx),
+            |s| s.pending_window_info = None,
+            |_| {
+                Err(ClientError::ReceiveFailed(
+                    "window info request timed out".into(),
+                ))
+            },
+        )
+        .await
     }
 
     /// Returns the cached snapshot, or requests one if none is cached.
@@ -610,37 +587,103 @@ mod tests {
     use super::*;
 
     fn sample_tree() -> WidgetSnapshot {
-        WidgetSnapshot {
-            id: 1,
-            type_name: "Column".into(),
-            display_label: "root".into(),
-            bounds: [0.0, 0.0, 400.0, 300.0],
-            padding: [0.0; 4],
-            margin: [0.0; 4],
-            children: vec![
-                WidgetSnapshot {
-                    id: 2,
-                    type_name: "Button".into(),
-                    display_label: "Save".into(),
-                    bounds: [10.0, 10.0, 100.0, 40.0],
-                    padding: [4.0, 8.0, 4.0, 8.0],
-                    margin: [0.0; 4],
-                    children: vec![],
-                    ..Default::default()
-                },
-                WidgetSnapshot {
-                    id: 3,
-                    type_name: "Button".into(),
-                    display_label: "Cancel".into(),
-                    bounds: [120.0, 10.0, 100.0, 40.0],
-                    padding: [4.0, 8.0, 4.0, 8.0],
-                    margin: [0.0; 4],
-                    children: vec![],
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+        let mut save = WidgetSnapshot::default();
+        save.id = 2;
+        save.type_name = "Button".into();
+        save.display_label = "Save".into();
+        save.bounds = [10.0, 10.0, 100.0, 40.0];
+        save.padding = [4.0, 8.0, 4.0, 8.0];
+
+        let mut cancel = WidgetSnapshot::default();
+        cancel.id = 3;
+        cancel.type_name = "Button".into();
+        cancel.display_label = "Cancel".into();
+        cancel.bounds = [120.0, 10.0, 100.0, 40.0];
+        cancel.padding = [4.0, 8.0, 4.0, 8.0];
+
+        let mut root = WidgetSnapshot::default();
+        root.id = 1;
+        root.type_name = "Column".into();
+        root.display_label = "root".into();
+        root.bounds = [0.0, 0.0, 400.0, 300.0];
+        root.children = vec![save, cancel];
+        root
+    }
+
+    fn disconnected_client(
+        cmd_tx: tokio::sync::mpsc::Sender<String>,
+        cached_snapshot: Option<WidgetSnapshot>,
+    ) -> DevToolsClient {
+        DevToolsClient {
+            state: Arc::new(Mutex::new(ClientState {
+                snapshot: cached_snapshot,
+                pending_snapshot: None,
+                pending_window_info: None,
+                pending_input: HashMap::new(),
+                pending_screenshot: None,
+                pending_continuity_start: None,
+                pending_continuity_report: None,
+                frame_capture_tx: None,
+                tracing_tx: None,
+            })),
+            cmd_tx,
+            next_input_seq: AtomicU64::new(1),
         }
+    }
+
+    #[tokio::test]
+    async fn request_reply_clears_slot_on_send_failure() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx); // close receiver so send_command fails immediately
+        let client = disconnected_client(tx, None);
+
+        let err = client
+            .request_reply_with_timeout(
+                InspectorCommand::RequestWindowInfo,
+                Duration::from_millis(20),
+                |s, tx| s.pending_window_info = Some(tx),
+                |s| s.pending_window_info = None,
+                |_| Err(ClientError::ReceiveFailed("timed out".into())),
+            )
+            .await
+            .expect_err("send should fail");
+        assert!(matches!(err, ClientError::SendFailed(_)));
+        assert!(client.state.lock().await.pending_window_info.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_reply_clears_slot_on_timeout_and_allows_fallback() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let client = disconnected_client(tx, Some(sample_tree()));
+
+        // No reader answers — wait times out, clears pending_snapshot, and returns cached snapshot.
+        let snap = client
+            .request_reply_with_timeout(
+                InspectorCommand::RequestSnapshot,
+                Duration::from_millis(10),
+                |s, tx| s.pending_snapshot = Some(tx),
+                |s| s.pending_snapshot = None,
+                |s| s.snapshot.clone().ok_or(ClientError::NoSnapshot),
+            )
+            .await
+            .expect("cached snapshot fallback");
+        assert_eq!(snap.id, 1);
+        assert!(client.state.lock().await.pending_snapshot.is_none());
+        assert!(rx.try_recv().is_ok());
+
+        // Window info timeout also clears its pending slot.
+        let err = client
+            .request_reply_with_timeout(
+                InspectorCommand::RequestWindowInfo,
+                Duration::from_millis(10),
+                |s, tx| s.pending_window_info = Some(tx),
+                |s| s.pending_window_info = None,
+                |_| Err(ClientError::ReceiveFailed("timed out".into())),
+            )
+            .await
+            .expect_err("window info should time out");
+        assert!(matches!(err, ClientError::ReceiveFailed(_)));
+        assert!(client.state.lock().await.pending_window_info.is_none());
     }
 
     #[test]

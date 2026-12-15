@@ -583,7 +583,7 @@ impl DevToolsServer {
             return;
         }
 
-        let mut snapshot: WidgetSnapshot = view_tree.snapshot().into();
+        let mut snapshot = view_tree.snapshot();
         // Merge overlay trees (open menus, dropdowns, tooltips, modals)
         // so that list_elements sees all visible content, while skipping
         // internal inspector/devtools highlight overlays so highlighting an
@@ -592,7 +592,7 @@ impl DevToolsServer {
             if is_internal_highlight_overlay(&layer.key) {
                 continue;
             }
-            snapshot.children.push(layer.tree.snapshot().into());
+            snapshot.children.push(layer.tree.snapshot());
         }
         if let Some(id) = focused_id {
             mark_focused(&mut snapshot, id);
@@ -1234,24 +1234,16 @@ mod tests {
 
     #[test]
     fn mark_focused_sets_focused_only_on_matching_node() {
-        let mut root = WidgetSnapshot {
-            id: 1,
-            children: vec![
-                WidgetSnapshot {
-                    id: 2,
-                    ..Default::default()
-                },
-                WidgetSnapshot {
-                    id: 3,
-                    children: vec![WidgetSnapshot {
-                        id: 4,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
+        let mut leaf4 = WidgetSnapshot::default();
+        leaf4.id = 4;
+        let mut node3 = WidgetSnapshot::default();
+        node3.id = 3;
+        node3.children = vec![leaf4];
+        let mut node2 = WidgetSnapshot::default();
+        node2.id = 2;
+        let mut root = WidgetSnapshot::default();
+        root.id = 1;
+        root.children = vec![node2, node3];
 
         assert!(mark_focused(&mut root, 4));
         assert_eq!(root.focused, None);

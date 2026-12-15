@@ -4,71 +4,20 @@
 //! inspection tools. All types are serializable and transport-agnostic.
 //!
 //! The devtools protocol types use internally-tagged serde representations
-//! (e.g., `#[serde(tag = "type")]`) for a cleaner wire format, while lumina's
-//! core types use the default externally-tagged representation. `From` impls
-//! handle conversion between the two.
+//! (e.g., `#[serde(tag = "type")]`, `#[serde(tag = "method")]`) for a cleaner
+//! wire format. Core data types ([`WidgetSnapshot`], [`LiveProperty`],
+//! [`LiveStyleSnapshot`]) are re-exported directly from `lumina::tools`, while
+//! [`InspectorCommand`] maps its core variants 1:1 with
+//! `lumina::tools::InspectorCommand`.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-// Type aliases for lumina's core types
 use lumina::tools::InspectorCommand as LuminaCommand;
-use lumina::tools::WidgetSnapshot as LuminaSnapshot;
-pub use lumina::tools::{KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot};
-
-/// A serializable snapshot of a single widget and its subtree.
-///
-/// Mirrors the data available from `lumina::Inspector::inspect()` and
-/// `ViewTree` query APIs, structured as a tree for transmission.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct WidgetSnapshot {
-    /// Unique identifier for this widget (from ViewId).
-    pub id: u64,
-    /// Widget type name (e.g., "Button", "Column", "TextInput").
-    pub type_name: String,
-    /// Human-readable label inferred from accessibility attributes,
-    /// role, or style summary.
-    pub display_label: String,
-    /// Absolute bounds: [x, y, width, height].
-    pub bounds: [f32; 4],
-    /// Computed padding: [top, right, bottom, left].
-    pub padding: [f32; 4],
-    /// Computed margin: [top, right, bottom, left].
-    pub margin: [f32; 4],
-    /// Child widgets.
-    pub children: Vec<WidgetSnapshot>,
-
-    // === Accessibility attributes ===
-    /// Semantic role (e.g., "Button", "Tab", "MenuItem"). Absent for generic containers.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    /// Accessibility label set by the widget author.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// Text content rendered by this view.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    /// Current value (sliders, text fields).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    /// Whether the element is disabled.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disabled: Option<bool>,
-    /// Whether the element is expanded (menus, accordions).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expanded: Option<bool>,
-    /// Whether the element is selected (tabs, list items).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected: Option<bool>,
-    /// Whether the element is checked (checkboxes).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked: Option<bool>,
-    /// Whether the element currently holds keyboard focus.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focused: Option<bool>,
-}
+pub use lumina::tools::{
+    KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot, WidgetSnapshot,
+};
 
 /// Per-frame rendering performance data from the compositor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,73 +160,161 @@ pub enum SyntheticInput {
     Text { text: String },
 }
 
-/// Commands sent from tools to the inspected app.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "method")]
-#[non_exhaustive]
-pub enum InspectorCommand {
-    /// Request a full widget tree snapshot.
-    RequestSnapshot,
-    /// Highlight a node in the running app's inspector overlay.
-    Highlight { id: u64 },
-    /// Select a node (persistent highlight + log info).
-    Select { id: u64 },
-    /// Clear the current highlight/selection.
-    ClearSelection,
-    /// Request the editable style snapshot for a single inspected node.
-    RequestNodeStyle { id: u64 },
-    /// Apply a typed live-editing property override on a node.
-    SetProperty { id: u64, property: LiveProperty },
-    /// Clear one live-editing property override on a node, restoring its base value.
-    ClearProperty { id: u64, field: LivePropertyField },
-    /// Clear every active live-editing property override across the app.
-    ClearAllProperties,
-    /// Start streaming frame capture data.
-    EnableFrameCapture,
-    /// Stop streaming frame capture data.
-    DisableFrameCapture,
-    /// Set the GPU debug overlay mode.
-    SetDebugOverlay { mode: String },
-    /// Query the current debug overlay mode.
-    QueryDebugOverlay,
-    /// Start forwarding tracing spans and events.
-    EnableTracing {
-        level: String,
-        target: Option<String>,
+/// Generates [`InspectorCommand`] together with bidirectional conversions to
+/// `lumina::tools::InspectorCommand` from a single table so core variants
+/// cannot drift between the enum, `into_lumina_command`, and `From`.
+macro_rules! define_inspector_commands {
+    (
+        core: {
+            $(
+                $(#[$core_meta:meta])*
+                $core_var:ident $({
+                    $(
+                        $(#[$core_field_meta:meta])*
+                        $core_field:ident : $core_ty:ty
+                    ),* $(,)?
+                })?,
+            )*
+        },
+        devtools: {
+            $(
+                $(#[$dt_meta:meta])*
+                $dt_var:ident $({
+                    $(
+                        $(#[$dt_field_meta:meta])*
+                        $dt_field:ident : $dt_ty:ty
+                    ),* $(,)?
+                })?,
+            )*
+        } $(,)?
+    ) => {
+        /// Commands sent from tools to the inspected app.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(tag = "method")]
+        #[non_exhaustive]
+        pub enum InspectorCommand {
+            $(
+                $(#[$core_meta])*
+                $core_var $({
+                    $(
+                        $(#[$core_field_meta])*
+                        $core_field : $core_ty,
+                    )*
+                })?,
+            )*
+            $(
+                $(#[$dt_meta])*
+                $dt_var $({
+                    $(
+                        $(#[$dt_field_meta])*
+                        $dt_field : $dt_ty,
+                    )*
+                })?,
+            )*
+        }
+
+        impl InspectorCommand {
+            /// Converts to a lumina core command, if this is a core inspector command.
+            ///
+            /// Returns `None` for devtools-only control commands (frame capture,
+            /// debug overlay, tracing, input injection, screenshots, continuity)
+            /// that should be handled by the devtools layer.
+            pub fn into_lumina_command(self) -> Option<LuminaCommand> {
+                match self {
+                    $(
+                        Self::$core_var $({ $($core_field),* })? => {
+                            Some(LuminaCommand::$core_var $({ $($core_field),* })?)
+                        }
+                    )*
+                    $(
+                        Self::$dt_var $({ $($dt_field: _),* })? => None,
+                    )*
+                }
+            }
+        }
+
+        impl From<LuminaCommand> for InspectorCommand {
+            fn from(c: LuminaCommand) -> Self {
+                match c {
+                    $(
+                        LuminaCommand::$core_var $({ $($core_field),* })? => {
+                            Self::$core_var $({ $($core_field),* })?
+                        }
+                    )*
+                    _ => Self::RequestSnapshot,
+                }
+            }
+        }
+    };
+}
+
+define_inspector_commands! {
+    core: {
+        /// Request a full widget tree snapshot.
+        RequestSnapshot,
+        /// Highlight a node in the running app's inspector overlay.
+        Highlight { id: u64 },
+        /// Select a node (persistent highlight + log info).
+        Select { id: u64 },
+        /// Clear the current highlight/selection.
+        ClearSelection,
+        /// Request the editable style snapshot for a single inspected node.
+        RequestNodeStyle { id: u64 },
+        /// Apply a typed live-editing property override on a node.
+        SetProperty { id: u64, property: LiveProperty },
+        /// Clear one live-editing property override on a node, restoring its base value.
+        ClearProperty { id: u64, field: LivePropertyField },
+        /// Clear every active live-editing property override across the app.
+        ClearAllProperties,
+        /// Request the window's position and content area size.
+        RequestWindowInfo,
+        /// Request a new window content size in logical pixels.
+        ///
+        /// This is a request to the windowing system: the window manager may
+        /// clamp the size or apply it asynchronously. Query the actual size
+        /// afterwards via `RequestWindowInfo` rather than assuming success.
+        Resize {
+            /// Target content width in logical pixels.
+            width: f32,
+            /// Target content height in logical pixels.
+            height: f32,
+        },
     },
-    /// Stop forwarding tracing data.
-    DisableTracing,
-    /// Request the window's position and content area size.
-    RequestWindowInfo,
-    /// Request a new window content size in logical pixels.
-    ///
-    /// This is a request to the windowing system: the window manager may
-    /// clamp the size or apply it asynchronously. Query the actual size
-    /// afterwards via `RequestWindowInfo` rather than assuming success.
-    Resize {
-        /// Target content width in logical pixels.
-        width: f32,
-        /// Target content height in logical pixels.
-        height: f32,
+    devtools: {
+        /// Start streaming frame capture data.
+        EnableFrameCapture,
+        /// Stop streaming frame capture data.
+        DisableFrameCapture,
+        /// Set the GPU debug overlay mode.
+        SetDebugOverlay { mode: String },
+        /// Query the current debug overlay mode.
+        QueryDebugOverlay,
+        /// Start forwarding tracing spans and events.
+        EnableTracing {
+            level: String,
+            target: Option<String>,
+        },
+        /// Stop forwarding tracing data.
+        DisableTracing,
+        /// Replay input into the app. The app answers with
+        /// [`ProtocolMessage::InputAck`] carrying the same `seq` once the input
+        /// has been dispatched and a frame rendered.
+        InjectInput { seq: u64, input: SyntheticInput },
+        /// Capture the window's next presented frame. The app answers with
+        /// [`ProtocolMessage::Screenshot`] or [`ProtocolMessage::ScreenshotFailed`].
+        CaptureScreenshot,
+        /// Start recording where every view is painted, frame by frame, for the
+        /// continuity test. The app samples the next frame it presents as the
+        /// baseline and answers with [`ProtocolMessage::ContinuityRecordingStarted`];
+        /// send the interaction under test only after that, or its first frame
+        /// is the baseline and the change is never seen. Replaces a recording
+        /// already running.
+        StartContinuityRecording,
+        /// Stop recording after the next presented frame, and analyse it. The
+        /// app answers with [`ProtocolMessage::ContinuityReport`], or
+        /// [`ProtocolMessage::ContinuityFailed`] when nothing was recording.
+        StopContinuityRecording,
     },
-    /// Replay input into the app. The app answers with
-    /// [`ProtocolMessage::InputAck`] carrying the same `seq` once the input
-    /// has been dispatched and a frame rendered.
-    InjectInput { seq: u64, input: SyntheticInput },
-    /// Capture the window's next presented frame. The app answers with
-    /// [`ProtocolMessage::Screenshot`] or [`ProtocolMessage::ScreenshotFailed`].
-    CaptureScreenshot,
-    /// Start recording where every view is painted, frame by frame, for the
-    /// continuity test. The app samples the next frame it presents as the
-    /// baseline and answers with [`ProtocolMessage::ContinuityRecordingStarted`];
-    /// send the interaction under test only after that, or its first frame
-    /// is the baseline and the change is never seen. Replaces a recording
-    /// already running.
-    StartContinuityRecording,
-    /// Stop recording after the next presented frame, and analyse it. The
-    /// app answers with [`ProtocolMessage::ContinuityReport`], or
-    /// [`ProtocolMessage::ContinuityFailed`] when nothing was recording.
-    StopContinuityRecording,
 }
 
 /// Top-level protocol message wrapper.
@@ -369,104 +406,6 @@ pub enum ProtocolMessage {
     /// Response to [`InspectorCommand::RequestNodeStyle`] when `id` is no
     /// longer present in the live tree (e.g. stale after a rebuild).
     NodeStyleNotFound { id: u64 },
-}
-
-// =============================================================================
-// Conversions: lumina core types <-> devtools wire types
-// =============================================================================
-
-impl From<LuminaSnapshot> for WidgetSnapshot {
-    fn from(s: LuminaSnapshot) -> Self {
-        Self {
-            id: s.id,
-            type_name: s.type_name,
-            display_label: s.display_label,
-            bounds: s.bounds,
-            padding: s.padding,
-            margin: s.margin,
-            children: s.children.into_iter().map(Into::into).collect(),
-            role: s.role,
-            label: s.label,
-            text: s.text,
-            value: s.value,
-            disabled: s.disabled,
-            expanded: s.expanded,
-            selected: s.selected,
-            checked: s.checked,
-            focused: None,
-        }
-    }
-}
-
-impl From<WidgetSnapshot> for LuminaSnapshot {
-    fn from(s: WidgetSnapshot) -> Self {
-        let mut out = Self::default();
-        out.id = s.id;
-        out.type_name = s.type_name;
-        out.display_label = s.display_label;
-        out.bounds = s.bounds;
-        out.padding = s.padding;
-        out.margin = s.margin;
-        out.children = s.children.into_iter().map(Into::into).collect();
-        out.role = s.role;
-        out.label = s.label;
-        out.text = s.text;
-        out.value = s.value;
-        out.disabled = s.disabled;
-        out.expanded = s.expanded;
-        out.selected = s.selected;
-        out.checked = s.checked;
-        out
-    }
-}
-
-impl InspectorCommand {
-    /// Converts to a lumina core command, if this is a core inspector command.
-    ///
-    /// Returns `None` for devtools-only control commands (frame capture,
-    /// debug overlay, tracing) that should be handled by the devtools layer.
-    pub fn into_lumina_command(self) -> Option<LuminaCommand> {
-        match self {
-            Self::RequestSnapshot => Some(LuminaCommand::RequestSnapshot),
-            Self::Highlight { id } => Some(LuminaCommand::Highlight { id }),
-            Self::Select { id } => Some(LuminaCommand::Select { id }),
-            Self::ClearSelection => Some(LuminaCommand::ClearSelection),
-            Self::RequestNodeStyle { id } => Some(LuminaCommand::RequestNodeStyle { id }),
-            Self::SetProperty { id, property } => Some(LuminaCommand::SetProperty { id, property }),
-            Self::ClearProperty { id, field } => Some(LuminaCommand::ClearProperty { id, field }),
-            Self::ClearAllProperties => Some(LuminaCommand::ClearAllProperties),
-            Self::EnableFrameCapture
-            | Self::DisableFrameCapture
-            | Self::SetDebugOverlay { .. }
-            | Self::QueryDebugOverlay
-            | Self::EnableTracing { .. }
-            | Self::DisableTracing
-            | Self::RequestWindowInfo
-            | Self::Resize { .. }
-            | Self::InjectInput { .. }
-            | Self::CaptureScreenshot
-            | Self::StartContinuityRecording
-            | Self::StopContinuityRecording => None,
-        }
-    }
-}
-
-impl From<LuminaCommand> for InspectorCommand {
-    fn from(c: LuminaCommand) -> Self {
-        match c {
-            LuminaCommand::RequestSnapshot => Self::RequestSnapshot,
-            LuminaCommand::Highlight { id } => Self::Highlight { id },
-            LuminaCommand::Select { id } => Self::Select { id },
-            LuminaCommand::ClearSelection => Self::ClearSelection,
-            LuminaCommand::RequestNodeStyle { id } => Self::RequestNodeStyle { id },
-            LuminaCommand::SetProperty { id, property } => Self::SetProperty { id, property },
-            LuminaCommand::ClearProperty { id, field } => Self::ClearProperty { id, field },
-            LuminaCommand::ClearAllProperties => Self::ClearAllProperties,
-            LuminaCommand::RequestWindowInfo => Self::RequestWindowInfo,
-            LuminaCommand::Resize { width, height } => Self::Resize { width, height },
-            _ => Self::RequestSnapshot,
-        }
-    }
 }
 
 // =============================================================================
@@ -570,8 +509,8 @@ pub fn is_valid_debug_overlay(mode: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn sample_snapshot() -> LuminaSnapshot {
-        let mut child = LuminaSnapshot::default();
+    fn sample_snapshot() -> WidgetSnapshot {
+        let mut child = WidgetSnapshot::default();
         child.id = 2;
         child.type_name = "Label".to_string();
         child.display_label = "Submit".to_string();
@@ -579,7 +518,7 @@ mod tests {
         child.label = Some("Submit".to_string());
         child.text = Some("Submit".to_string());
 
-        let mut root = LuminaSnapshot::default();
+        let mut root = WidgetSnapshot::default();
         root.id = 1;
         root.type_name = "Button".to_string();
         root.display_label = "Submit".to_string();
@@ -592,29 +531,32 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_conversion_preserves_fields() {
-        let lumina = sample_snapshot();
-        let wire: WidgetSnapshot = lumina.clone().into();
+    fn widget_snapshot_reexport_preserves_focused_through_json() {
+        let mut snap: lumina::tools::WidgetSnapshot = sample_snapshot();
+        snap.focused = Some(true);
 
-        assert_eq!(wire.id, lumina.id);
-        assert_eq!(wire.type_name, lumina.type_name);
-        assert_eq!(wire.display_label, lumina.display_label);
-        assert_eq!(wire.bounds, lumina.bounds);
-        assert_eq!(wire.padding, lumina.padding);
-        assert_eq!(wire.margin, lumina.margin);
-        assert_eq!(wire.children.len(), 1);
-        assert_eq!(wire.children[0].id, 2);
-    }
+        let msg = ProtocolMessage::Snapshot { root: snap };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"focused\":true"), "{json}");
+        // Child has focused: None, which should be omitted on the wire.
+        assert!(!json.contains("\"focused\":null"), "{json}");
 
-    #[test]
-    fn snapshot_round_trips_through_conversion() {
-        let original = sample_snapshot();
-        let wire: WidgetSnapshot = original.clone().into();
-        let back: LuminaSnapshot = wire.into();
+        let back: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        match back {
+            ProtocolMessage::Snapshot { root } => {
+                assert_eq!(root.focused, Some(true));
+                assert_eq!(root.children[0].focused, None);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
 
-        assert_eq!(back.id, original.id);
-        assert_eq!(back.type_name, original.type_name);
-        assert_eq!(back.children.len(), original.children.len());
+        // Legacy payload without `"focused"` deserializes with `focused: None`.
+        let legacy = json.replace(",\"focused\":true", "");
+        let parsed: ProtocolMessage = serde_json::from_str(&legacy).unwrap();
+        match parsed {
+            ProtocolMessage::Snapshot { root } => assert_eq!(root.focused, None),
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
     }
 
     #[test]
@@ -634,15 +576,40 @@ mod tests {
                 field: LivePropertyField::Width,
             },
             InspectorCommand::ClearAllProperties,
+            InspectorCommand::RequestWindowInfo,
+            InspectorCommand::Resize {
+                width: 600.0,
+                height: 400.0,
+            },
         ];
 
         for cmd in commands {
-            let lumina: LuminaCommand = cmd.clone().into_lumina_command().unwrap();
+            let lumina: LuminaCommand = cmd
+                .clone()
+                .into_lumina_command()
+                .expect("core command must map to LuminaCommand");
             let back: InspectorCommand = lumina.into();
             let json_original = serde_json::to_string(&cmd).unwrap();
             let json_back = serde_json::to_string(&back).unwrap();
             assert_eq!(json_original, json_back);
         }
+    }
+
+    #[test]
+    fn request_window_info_and_resize_map_to_lumina_command() {
+        assert!(matches!(
+            InspectorCommand::RequestWindowInfo.into_lumina_command(),
+            Some(LuminaCommand::RequestWindowInfo)
+        ));
+        assert!(matches!(
+            InspectorCommand::Resize {
+                width: 800.0,
+                height: 600.0,
+            }
+            .into_lumina_command(),
+            Some(LuminaCommand::Resize { width, height })
+                if (width - 800.0).abs() < f32::EPSILON && (height - 600.0).abs() < f32::EPSILON
+        ));
     }
 
     #[test]
@@ -659,10 +626,6 @@ mod tests {
                 target: None,
             },
             InspectorCommand::DisableTracing,
-            InspectorCommand::Resize {
-                width: 600.0,
-                height: 400.0,
-            },
             InspectorCommand::InjectInput {
                 seq: 1,
                 input: SyntheticInput::Click {
@@ -672,6 +635,8 @@ mod tests {
                 },
             },
             InspectorCommand::CaptureScreenshot,
+            InspectorCommand::StartContinuityRecording,
+            InspectorCommand::StopContinuityRecording,
         ];
 
         for cmd in commands {
@@ -860,7 +825,7 @@ mod tests {
 
     #[test]
     fn protocol_message_snapshot_wire_format() {
-        let snapshot: WidgetSnapshot = sample_snapshot().into();
+        let snapshot = sample_snapshot();
         let msg = ProtocolMessage::Snapshot { root: snapshot };
         let json = serde_json::to_string(&msg).unwrap();
 
@@ -881,7 +846,7 @@ mod tests {
 
     #[test]
     fn protocol_message_round_trips_json() {
-        let snapshot: WidgetSnapshot = sample_snapshot().into();
+        let snapshot = sample_snapshot();
         let msg = ProtocolMessage::Snapshot { root: snapshot };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: ProtocolMessage = serde_json::from_str(&json).unwrap();

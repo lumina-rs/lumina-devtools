@@ -17,9 +17,53 @@ use super::screenshot::{self, WindowRegion};
 use super::ws_client::{self, DevToolsClient};
 use lumina::tools::ContinuityReport;
 
-use crate::protocol::SyntheticInput;
+use crate::protocol::{SyntheticInput, WidgetSnapshot};
 
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:9229";
+
+/// Identifies a UI target by widget ID, accessibility label, or explicit
+/// logical window-content coordinates.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize, JsonSchema)]
+pub struct ElementTarget {
+    /// Element ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<u64>,
+    /// Element label to search for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// X in logical pixels from the left of the window content area (the
+    /// same space as `list_elements` bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    /// Y in logical pixels from the top of the window content area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+}
+
+impl ElementTarget {
+    fn as_ref(&self) -> TargetRef<'_> {
+        TargetRef {
+            element_id: self.element_id,
+            label: self.label.as_deref(),
+            x: self.x,
+            y: self.y,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TargetRef<'a> {
+    element_id: Option<u64>,
+    label: Option<&'a str>,
+    x: Option<f32>,
+    y: Option<f32>,
+}
+
+impl TargetRef<'_> {
+    fn is_specified(self) -> bool {
+        self.element_id.is_some() || self.label.is_some() || self.x.is_some() || self.y.is_some()
+    }
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ConnectParams {
@@ -49,89 +93,109 @@ pub struct LaunchParams {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ClickParams {
-    /// Element ID to click.
-    pub element_id: Option<u64>,
-    /// Element label to search for.
-    pub label: Option<String>,
-    /// X in logical pixels from the left of the window content area (the
-    /// same space as `list_elements` bounds).
-    pub x: Option<f32>,
-    /// Y in logical pixels from the top of the window content area.
-    pub y: Option<f32>,
+    /// Target element or coordinates to click.
+    #[serde(flatten)]
+    pub target: ElementTarget,
     /// Mouse button: "left" (default), "right", or "middle".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub button: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct DragParams {
     /// Starting element ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_element_id: Option<u64>,
     /// Starting element label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_label: Option<String>,
     /// Starting X in logical pixels from the left of the window content area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_x: Option<f32>,
     /// Starting Y in logical pixels from the top of the window content area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_y: Option<f32>,
     /// Ending element ID (alternative to `to_label`, `to_x`/`to_y`, or `dx`/`dy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_element_id: Option<u64>,
     /// Ending element label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_label: Option<String>,
     /// Ending X in logical pixels from the left of the window content area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_x: Option<f32>,
     /// Ending Y in logical pixels from the top of the window content area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_y: Option<f32>,
     /// Horizontal drag delta in logical pixels from the start point (alternative to `to_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dx: Option<f32>,
     /// Vertical drag delta in logical pixels from the start point (alternative to `to_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dy: Option<f32>,
     /// Mouse button: "left" (default), "right", or "middle".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub button: Option<String>,
     /// Number of intermediate pointer-move steps (default: 10, clamped to 1..=60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct HoverParams {
-    /// Element ID to hover over.
-    pub element_id: Option<u64>,
-    /// Element label to search for.
-    pub label: Option<String>,
-    /// X in logical pixels from the left of the window content area.
-    pub x: Option<f32>,
-    /// Y in logical pixels from the top of the window content area.
-    pub y: Option<f32>,
+impl DragParams {
+    fn start_target(&self) -> TargetRef<'_> {
+        TargetRef {
+            element_id: self.from_element_id,
+            label: self.from_label.as_deref(),
+            x: self.from_x,
+            y: self.from_y,
+        }
+    }
+
+    fn end_target(&self) -> TargetRef<'_> {
+        TargetRef {
+            element_id: self.to_element_id,
+            label: self.to_label.as_deref(),
+            x: self.to_x,
+            y: self.to_y,
+        }
+    }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
+pub struct HoverParams {
+    /// Target element or coordinates to hover over.
+    #[serde(flatten)]
+    pub target: ElementTarget,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct TypeTextParams {
     /// The text string to type.
     pub text: String,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct PressKeyParams {
     /// Key name: enter, tab, escape, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, or a single character.
     pub key: String,
     /// Optional modifier keys to hold: "shift", "ctrl", "alt"/"option", "cmd"/"meta"/"super", or "primary".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ScrollParams {
     /// Horizontal wheel lines (positive = left, winit's convention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dx: Option<i32>,
     /// Vertical wheel lines (positive = up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dy: Option<i32>,
-    /// Element ID to scroll over (moves the pointer there first).
-    pub element_id: Option<u64>,
-    /// Element label to scroll over.
-    pub label: Option<String>,
-    /// X in logical pixels from the left of the window content area.
-    pub x: Option<f32>,
-    /// Y in logical pixels from the top of the window content area.
-    pub y: Option<f32>,
+    /// Optional target element or coordinates to scroll over (moves the pointer there first).
+    #[serde(flatten)]
+    pub target: ElementTarget,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -148,19 +212,21 @@ pub struct ScreenshotParams {
     pub full_screen: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ResizeParams {
     /// Target window content width in logical pixels.
     pub width: f32,
     /// Target window content height in logical pixels.
     pub height: f32,
     /// Maximum milliseconds to wait for the size to settle (default: 3000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct WaitForIdleParams {
     /// Maximum wait time in milliseconds (default: 5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -202,63 +268,23 @@ pub struct TracingSnapshotParams {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BatchAction {
     /// Click on an element by ID, label, or coordinates.
-    Click {
-        element_id: Option<u64>,
-        label: Option<String>,
-        x: Option<f32>,
-        y: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        button: Option<String>,
-    },
+    Click(ClickParams),
     /// Press, drag across intermediate frames, and release.
-    Drag {
-        from_element_id: Option<u64>,
-        from_label: Option<String>,
-        from_x: Option<f32>,
-        from_y: Option<f32>,
-        to_element_id: Option<u64>,
-        to_label: Option<String>,
-        to_x: Option<f32>,
-        to_y: Option<f32>,
-        dx: Option<f32>,
-        dy: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        button: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        steps: Option<u32>,
-    },
+    Drag(DragParams),
     /// Hover over an element by ID, label, or coordinates.
-    Hover {
-        element_id: Option<u64>,
-        label: Option<String>,
-        x: Option<f32>,
-        y: Option<f32>,
-    },
+    Hover(HoverParams),
     /// Type a text string.
-    TypeText { text: String },
+    TypeText(TypeTextParams),
     /// Press a key with optional modifier keys.
-    PressKey {
-        key: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        modifiers: Option<Vec<String>>,
-    },
+    PressKey(PressKeyParams),
     /// Scroll the mouse wheel, optionally over an element or position.
-    Scroll {
-        dx: Option<i32>,
-        dy: Option<i32>,
-        element_id: Option<u64>,
-        label: Option<String>,
-        x: Option<f32>,
-        y: Option<f32>,
-    },
+    Scroll(ScrollParams),
     /// Resize the app window to a target content size in logical pixels.
     /// Set `wait_for_settle` to `false` during live-resize profiling sweeps
     /// to fire the resize request without waiting for the WM size to settle.
     Resize {
-        width: f32,
-        height: f32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        timeout_ms: Option<u64>,
+        #[serde(flatten)]
+        params: ResizeParams,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_for_settle: Option<bool>,
     },
@@ -269,7 +295,7 @@ pub enum BatchAction {
         format: Option<String>,
     },
     /// Wait for UI to settle.
-    WaitForIdle { timeout_ms: Option<u64> },
+    WaitForIdle(WaitForIdleParams),
     /// Perform one interaction and report what it moved discontinuously.
     CheckContinuity {
         interaction: Box<BatchAction>,
@@ -296,21 +322,6 @@ pub struct BatchParams {
     pub output_json_path: Option<String>,
 }
 
-struct DragRequest<'a> {
-    from_element_id: Option<u64>,
-    from_label: Option<&'a str>,
-    from_x: Option<f32>,
-    from_y: Option<f32>,
-    to_element_id: Option<u64>,
-    to_label: Option<&'a str>,
-    to_x: Option<f32>,
-    to_y: Option<f32>,
-    dx: Option<f32>,
-    dy: Option<f32>,
-    button: Option<&'a str>,
-    steps: Option<u32>,
-}
-
 enum BatchStepResult {
     Text(String),
     Image { base64: String, mime: &'static str },
@@ -319,15 +330,15 @@ enum BatchStepResult {
 
 fn batch_action_name(action: &BatchAction) -> &'static str {
     match action {
-        BatchAction::Click { .. } => "click",
-        BatchAction::Drag { .. } => "drag",
-        BatchAction::Hover { .. } => "hover",
-        BatchAction::TypeText { .. } => "type_text",
-        BatchAction::PressKey { .. } => "press_key",
-        BatchAction::Scroll { .. } => "scroll",
+        BatchAction::Click(_) => "click",
+        BatchAction::Drag(_) => "drag",
+        BatchAction::Hover(_) => "hover",
+        BatchAction::TypeText(_) => "type_text",
+        BatchAction::PressKey(_) => "press_key",
+        BatchAction::Scroll(_) => "scroll",
         BatchAction::Resize { .. } => "resize",
         BatchAction::Screenshot { .. } => "screenshot",
-        BatchAction::WaitForIdle { .. } => "wait_for_idle",
+        BatchAction::WaitForIdle(_) => "wait_for_idle",
         BatchAction::CheckContinuity { .. } => "check_continuity",
         BatchAction::ListElements {} => "list_elements",
         BatchAction::Sleep { .. } => "sleep",
@@ -371,16 +382,21 @@ impl LuminaMcpServer {
         }
     }
 
-    async fn ensure_connected(&self) -> Result<(), String> {
-        let mut client = self.ws_client.lock().await;
-        if client.is_none() {
+    /// Ensures a WebSocket connection exists and returns a locked guard to the
+    /// connected [`DevToolsClient`].
+    async fn connected_client(
+        &self,
+    ) -> Result<tokio::sync::MappedMutexGuard<'_, DevToolsClient>, String> {
+        let mut guard = self.ws_client.lock().await;
+        if guard.is_none() {
             let url = self.ws_url.lock().await.clone();
-            let c = DevToolsClient::connect(&url)
+            let client = DevToolsClient::connect(&url)
                 .await
                 .map_err(|e| format!("Failed to connect to {url}: {e}"))?;
-            *client = Some(c);
+            *guard = Some(client);
         }
-        Ok(())
+        tokio::sync::MutexGuard::try_map(guard, |opt| opt.as_mut())
+            .map_err(|_| "Not connected".to_string())
     }
 
     /// Resolves an element, label, or explicit position to a point in the
@@ -388,14 +404,8 @@ impl LuminaMcpServer {
     /// reports bounds in and the space injected input is delivered in. No
     /// screen coordinates are involved, so this works on Wayland, which
     /// never tells a client where its window is.
-    async fn resolve_point(
-        &self,
-        element_id: Option<u64>,
-        label: Option<&str>,
-        x: Option<f32>,
-        y: Option<f32>,
-    ) -> Result<(f32, f32), String> {
-        self.resolve_optional_point(element_id, label, x, y)
+    async fn resolve_point(&self, target: TargetRef<'_>) -> Result<(f32, f32), String> {
+        self.resolve_optional_point(target)
             .await?
             .ok_or_else(|| "Provide element_id, label, or x/y coordinates".to_string())
     }
@@ -404,17 +414,12 @@ impl LuminaMcpServer {
     /// target was given at all.
     async fn resolve_optional_point(
         &self,
-        element_id: Option<u64>,
-        label: Option<&str>,
-        x: Option<f32>,
-        y: Option<f32>,
+        target: TargetRef<'_>,
     ) -> Result<Option<(f32, f32)>, String> {
-        if element_id.is_some() || label.is_some() {
-            self.ensure_connected().await?;
-            let client = self.ws_client.lock().await;
-            let client = client.as_ref().ok_or("not connected")?;
+        if target.element_id.is_some() || target.label.is_some() {
+            let client = self.connected_client().await?;
             let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
-            let el = match (element_id, label) {
+            let el = match (target.element_id, target.label) {
                 (Some(id), _) => ws_client::find_element(&snapshot, id)
                     .ok_or_else(|| format!("Element {id} not found"))?,
                 (None, Some(lbl)) => ws_client::find_element_by_label(&snapshot, lbl)
@@ -424,7 +429,7 @@ impl LuminaMcpServer {
             return Ok(Some(ws_client::element_center(&el.bounds)));
         }
 
-        match (x, y) {
+        match (target.x, target.y) {
             (Some(x), Some(y)) => Ok(Some((x, y))),
             (None, None) => Ok(None),
             _ => Err("Provide both x and y".into()),
@@ -433,9 +438,7 @@ impl LuminaMcpServer {
 
     /// Replays input into the app and waits for the frame that dispatched it.
     async fn inject(&self, input: SyntheticInput) -> Result<(), String> {
-        self.ensure_connected().await?;
-        let client = self.ws_client.lock().await;
-        let client = client.as_ref().ok_or("not connected")?;
+        let client = self.connected_client().await?;
         client.inject_input(input).await.map_err(|e| e.to_string())
     }
 
@@ -446,11 +449,9 @@ impl LuminaMcpServer {
     /// captures the screen instead: cropped to the window when the app can
     /// report its position (X11, macOS), the full screen otherwise.
     async fn capture_window_png(&self) -> Result<Vec<u8>, String> {
-        self.ensure_connected().await?;
         let mut failures = Vec::new();
         let region = {
-            let guard = self.ws_client.lock().await;
-            let client = guard.as_ref().ok_or("not connected")?;
+            let client = self.connected_client().await?;
             match client.capture_screenshot().await {
                 Ok(png) => return Ok(png),
                 Err(e) => failures.push(format!("app frame readback: {e}")),
@@ -503,101 +504,44 @@ impl LuminaMcpServer {
 
     async fn execute_batch_step(&self, action: &BatchAction) -> BatchStepResult {
         match action {
-            BatchAction::Click {
-                element_id,
-                label,
-                x,
-                y,
-                button,
-            } => match self
-                .click_at(*element_id, label.as_deref(), *x, *y, button.as_deref())
-                .await
-            {
+            BatchAction::Click(params) => match self.click_at(params).await {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::Drag {
-                from_element_id,
-                from_label,
-                from_x,
-                from_y,
-                to_element_id,
-                to_label,
-                to_x,
-                to_y,
-                dx,
-                dy,
-                button,
-                steps,
-            } => match self
-                .drag_from_to(DragRequest {
-                    from_element_id: *from_element_id,
-                    from_label: from_label.as_deref(),
-                    from_x: *from_x,
-                    from_y: *from_y,
-                    to_element_id: *to_element_id,
-                    to_label: to_label.as_deref(),
-                    to_x: *to_x,
-                    to_y: *to_y,
-                    dx: *dx,
-                    dy: *dy,
-                    button: button.as_deref(),
-                    steps: *steps,
-                })
-                .await
-            {
+            BatchAction::Drag(params) => match self.drag_from_to(params).await {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::Hover {
-                element_id,
-                label,
-                x,
-                y,
-            } => match self.hover_at(*element_id, label.as_deref(), *x, *y).await {
+            BatchAction::Hover(params) => match self.hover_at(params).await {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::TypeText { text } => match self.type_string(text).await {
+            BatchAction::TypeText(params) => match self.type_string(&params.text).await {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::PressKey { key, modifiers } => {
-                match self.press(key, modifiers.as_deref().unwrap_or(&[])).await {
-                    Ok(msg) => BatchStepResult::Text(msg),
-                    Err(e) => BatchStepResult::Error(e),
-                }
-            }
+            BatchAction::PressKey(params) => match self.press(params).await {
+                Ok(msg) => BatchStepResult::Text(msg),
+                Err(e) => BatchStepResult::Error(e),
+            },
 
-            BatchAction::Scroll {
-                dx,
-                dy,
-                element_id,
-                label,
-                x,
-                y,
-            } => match self
-                .scroll_by(*dx, *dy, *element_id, label.as_deref(), *x, *y)
-                .await
-            {
+            BatchAction::Scroll(params) => match self.scroll_by(params).await {
                 Ok(msg) => BatchStepResult::Text(msg),
                 Err(e) => BatchStepResult::Error(e),
             },
 
             BatchAction::Resize {
-                width,
-                height,
-                timeout_ms,
+                params,
                 wait_for_settle,
             } => match self
                 .resize_window(
-                    *width,
-                    *height,
-                    *timeout_ms,
+                    params.width,
+                    params.height,
+                    params.timeout_ms,
                     wait_for_settle.unwrap_or(true),
                 )
                 .await
@@ -622,8 +566,8 @@ impl LuminaMcpServer {
                 }
             }
 
-            BatchAction::WaitForIdle { timeout_ms } => {
-                match self.wait_until_idle(idle_timeout(*timeout_ms)).await {
+            BatchAction::WaitForIdle(params) => {
+                match self.wait_until_idle(idle_timeout(params.timeout_ms)).await {
                     Ok(elapsed) => {
                         BatchStepResult::Text(format!("settled in {}ms", elapsed.as_millis()))
                     }
@@ -643,12 +587,9 @@ impl LuminaMcpServer {
             },
 
             BatchAction::ListElements {} => {
-                if let Err(e) = self.ensure_connected().await {
-                    return BatchStepResult::Error(e);
-                }
-                let client = self.ws_client.lock().await;
-                let Some(client) = client.as_ref() else {
-                    return BatchStepResult::Error("not connected".to_string());
+                let client = match self.connected_client().await {
+                    Ok(c) => c,
+                    Err(e) => return BatchStepResult::Error(e),
                 };
                 match client.get_snapshot().await {
                     Ok(snapshot) => {
@@ -696,11 +637,7 @@ impl LuminaMcpServer {
             ));
         }
 
-        self.ensure_connected().await?;
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return Err("Not connected".to_string());
-        };
+        let client = self.connected_client().await?;
 
         if !wait_for_settle {
             client
@@ -807,13 +744,8 @@ impl LuminaMcpServer {
     /// Polls widget snapshots until two in a row match, meaning the UI has
     /// settled, and returns how long that took.
     async fn wait_until_idle(&self, timeout: Duration) -> Result<Duration, String> {
-        self.ensure_connected().await?;
+        let client = self.connected_client().await?;
         let start = tokio::time::Instant::now();
-
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return Err("not connected".to_string());
-        };
 
         let mut last_json = String::new();
         while start.elapsed() < timeout {
@@ -840,12 +772,12 @@ impl LuminaMcpServer {
     ) -> Result<String, String> {
         if !matches!(
             interaction,
-            BatchAction::Click { .. }
-                | BatchAction::Drag { .. }
-                | BatchAction::Hover { .. }
-                | BatchAction::TypeText { .. }
-                | BatchAction::PressKey { .. }
-                | BatchAction::Scroll { .. }
+            BatchAction::Click(_)
+                | BatchAction::Drag(_)
+                | BatchAction::Hover(_)
+                | BatchAction::TypeText(_)
+                | BatchAction::PressKey(_)
+                | BatchAction::Scroll(_)
         ) {
             return Err(format!(
                 "check_continuity wraps one interaction (click, drag, hover, type_text, press_key \
@@ -854,7 +786,6 @@ impl LuminaMcpServer {
             ));
         }
 
-        self.ensure_connected().await?;
         self.start_continuity().await?;
 
         // Boxed: the interaction runs through the batch executor, which is
@@ -882,59 +813,43 @@ impl LuminaMcpServer {
     }
 
     async fn start_continuity(&self) -> Result<(), String> {
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return Err("not connected".to_string());
-        };
+        let client = self.connected_client().await?;
         client.start_continuity().await.map_err(|e| e.to_string())
     }
 
     async fn stop_continuity(&self) -> Result<ContinuityReport, String> {
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return Err("not connected".to_string());
-        };
+        let client = self.connected_client().await?;
         client.stop_continuity().await.map_err(|e| e.to_string())
     }
 
-    async fn click_at(
-        &self,
-        element_id: Option<u64>,
-        label: Option<&str>,
-        x: Option<f32>,
-        y: Option<f32>,
-        button: Option<&str>,
-    ) -> Result<String, String> {
-        let btn = parse_mouse_button(button)?;
-        let (x, y) = self.resolve_point(element_id, label, x, y).await?;
+    async fn click_at(&self, params: &ClickParams) -> Result<String, String> {
+        let btn = parse_mouse_button(params.button.as_deref())?;
+        let (x, y) = self.resolve_point(params.target.as_ref()).await?;
         self.inject(SyntheticInput::Click { x, y, button: btn })
             .await
             .map_err(|e| format!("click failed: {e}"))?;
         Ok(format!("clicked at ({x:.0}, {y:.0})"))
     }
 
-    async fn drag_from_to(&self, req: DragRequest<'_>) -> Result<String, String> {
-        let btn = parse_mouse_button(req.button)?;
+    async fn drag_from_to(&self, params: &DragParams) -> Result<String, String> {
+        let btn = parse_mouse_button(params.button.as_deref())?;
         let (x0, y0) = self
-            .resolve_point(req.from_element_id, req.from_label, req.from_x, req.from_y)
+            .resolve_point(params.start_target())
             .await
             .map_err(|e| format!("drag start: {e}"))?;
-        let has_to = req.to_element_id.is_some()
-            || req.to_label.is_some()
-            || req.to_x.is_some()
-            || req.to_y.is_some();
-        let (x1, y1) = if has_to {
-            self.resolve_point(req.to_element_id, req.to_label, req.to_x, req.to_y)
+        let to = params.end_target();
+        let (x1, y1) = if to.is_specified() {
+            self.resolve_point(to)
                 .await
                 .map_err(|e| format!("drag end: {e}"))?
-        } else if req.dx.is_some() || req.dy.is_some() {
-            (x0 + req.dx.unwrap_or(0.0), y0 + req.dy.unwrap_or(0.0))
+        } else if params.dx.is_some() || params.dy.is_some() {
+            (x0 + params.dx.unwrap_or(0.0), y0 + params.dy.unwrap_or(0.0))
         } else {
             return Err(
                 "drag end: specify to_element_id, to_label, to_x/to_y, or dx/dy".to_string(),
             );
         };
-        let steps = req.steps.unwrap_or(10).clamp(1, 60);
+        let steps = params.steps.unwrap_or(10).clamp(1, 60);
 
         self.inject(SyntheticInput::PointerDown {
             x: x0,
@@ -975,18 +890,12 @@ impl LuminaMcpServer {
         ))
     }
 
-    async fn hover_at(
-        &self,
-        element_id: Option<u64>,
-        label: Option<&str>,
-        x: Option<f32>,
-        y: Option<f32>,
-    ) -> Result<String, String> {
-        let (x, y) = self.resolve_point(element_id, label, x, y).await?;
+    async fn hover_at(&self, params: &HoverParams) -> Result<String, String> {
+        let (x, y) = self.resolve_point(params.target.as_ref()).await?;
         self.inject(SyntheticInput::PointerMove { x, y })
             .await
             .map_err(|e| format!("move failed: {e}"))?;
-        if let Some(id) = element_id {
+        if let Some(id) = params.target.element_id {
             let client = self.ws_client.lock().await;
             if let Some(c) = client.as_ref() {
                 let _ = c.highlight(id).await;
@@ -1004,32 +913,25 @@ impl LuminaMcpServer {
         Ok(format!("typed \"{text}\""))
     }
 
-    async fn press(&self, key: &str, modifiers: &[String]) -> Result<String, String> {
+    async fn press(&self, params: &PressKeyParams) -> Result<String, String> {
+        let modifiers = params.modifiers.as_deref().unwrap_or(&[]);
         self.inject(SyntheticInput::KeyPress {
-            key: key.to_string(),
+            key: params.key.clone(),
             modifiers: modifiers.to_vec(),
         })
         .await
         .map_err(|e| format!("key press failed: {e}"))?;
         if modifiers.is_empty() {
-            Ok(format!("pressed {key}"))
+            Ok(format!("pressed {}", params.key))
         } else {
-            Ok(format!("pressed {}+{key}", modifiers.join("+")))
+            Ok(format!("pressed {}+{}", modifiers.join("+"), params.key))
         }
     }
 
-    async fn scroll_by(
-        &self,
-        dx: Option<i32>,
-        dy: Option<i32>,
-        element_id: Option<u64>,
-        label: Option<&str>,
-        x: Option<f32>,
-        y: Option<f32>,
-    ) -> Result<String, String> {
-        let dx = dx.unwrap_or(0);
-        let dy = dy.unwrap_or(0);
-        let at = self.resolve_optional_point(element_id, label, x, y).await?;
+    async fn scroll_by(&self, params: &ScrollParams) -> Result<String, String> {
+        let dx = params.dx.unwrap_or(0);
+        let dy = params.dy.unwrap_or(0);
+        let at = self.resolve_optional_point(params.target.as_ref()).await?;
         self.inject(SyntheticInput::Scroll {
             x: at.map(|p| p.0),
             y: at.map(|p| p.1),
@@ -1045,10 +947,10 @@ impl LuminaMcpServer {
     }
 }
 
-fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String {
+fn format_tree(node: &WidgetSnapshot, indent: usize) -> String {
     let prefix = "  ".repeat(indent);
     let b = &node.bounds;
-    let type_badge = abbreviate_type(&node.type_name);
+    let type_badge = WidgetSnapshot::abbreviate_type(&node.type_name);
 
     // Smart display label: prefer the a11y label, fall back to dimensions
     let display_label = match &node.label {
@@ -1097,19 +999,6 @@ fn format_tree(node: &crate::protocol::WidgetSnapshot, indent: usize) -> String 
         s.push_str(&format_tree(child, indent + 1));
     }
     s
-}
-
-/// Shortens type names for compact display, matching lumina-ui's inspector badges.
-fn abbreviate_type(type_name: &str) -> &str {
-    match type_name {
-        "Container" => "Box",
-        "TextField" => "Input",
-        "Navigation" => "Nav",
-        "ProgressBar" => "Progress",
-        "RadioButton" => "Radio",
-        "StaticText" => "Text",
-        other => other,
-    }
 }
 
 /// Tool replies read as sentences; the shared helpers speak in lowercase so
@@ -1372,6 +1261,28 @@ fn format_frame_stats(captures: &[crate::protocol::WireFrameCapture]) -> String 
     s
 }
 
+fn format_frame_stats_with_export(
+    captures: &[crate::protocol::WireFrameCapture],
+    output_json_path: Option<&str>,
+) -> String {
+    let mut report = format_frame_stats(captures);
+    if let Some(path) = output_json_path {
+        match write_captures_json(path, captures) {
+            Ok(n) => report.push_str(&format!("\nWrote {n} raw captures to {path}\n")),
+            Err(e) => report.push_str(&format!("\nWarning: {e}\n")),
+        }
+    }
+    report
+}
+
+fn format_tracing_fields(fields: &std::collections::HashMap<String, serde_json::Value>) -> String {
+    if fields.is_empty() {
+        return String::new();
+    }
+    let fields_str: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!(" {{{}}}", fields_str.join(", "))
+}
+
 fn format_tracing_snapshot(messages: &[crate::protocol::ProtocolMessage]) -> String {
     use crate::protocol::ProtocolMessage;
     use std::collections::HashMap;
@@ -1394,13 +1305,7 @@ fn format_tracing_snapshot(messages: &[crate::protocol::ProtocolMessage]) -> Str
             } => {
                 spans.insert(*id, (name.clone(), *parent_id));
                 span_count += 1;
-                let fields_str: Vec<String> =
-                    fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                let fields_display = if fields_str.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {{{}}}", fields_str.join(", "))
-                };
+                let fields_display = format_tracing_fields(fields);
                 output.push_str(&format!(
                     "[{level}] SPAN {name} ({target}){fields_display}\n"
                 ));
@@ -1419,13 +1324,7 @@ fn format_tracing_snapshot(messages: &[crate::protocol::ProtocolMessage]) -> Str
                 ..
             } => {
                 event_count += 1;
-                let fields_str: Vec<String> =
-                    fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                let fields_display = if fields_str.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {{{}}}", fields_str.join(", "))
-                };
+                let fields_display = format_tracing_fields(fields);
                 output.push_str(&format!("[{level}] {message} ({target}){fields_display}\n"));
             }
             _ => {}
@@ -1511,12 +1410,9 @@ impl LuminaMcpServer {
         description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded/focused), and bounds"
     )]
     async fn list_elements(&self) -> String {
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
-        }
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
         };
         match client.get_snapshot().await {
             Ok(snapshot) => format_tree(&snapshot, 0),
@@ -1528,18 +1424,8 @@ impl LuminaMcpServer {
         description = "Click on a UI element by element_id, label, or x/y (logical pixels in the window content area, as reported by list_elements). Optional button: \"left\" (default), \"right\", or \"middle\". Returns after the app has dispatched the click and rendered a frame."
     )]
     async fn click(&self, Parameters(params): Parameters<ClickParams>) -> String {
-        match self
-            .click_at(
-                params.element_id,
-                params.label.as_deref(),
-                params.x,
-                params.y,
-                params.button.as_deref(),
-            )
-            .await
-        {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+        match self.click_at(&params).await {
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
@@ -1547,25 +1433,8 @@ impl LuminaMcpServer {
         description = "Drag the pointer from a start point (from_element_id, from_label, or from_x/from_y) to an end point (to_element_id, to_label, to_x/to_y, or relative dx/dy) across rendered intermediate frames. Optional button (\"left\" default, \"right\", \"middle\") and steps (default 10)."
     )]
     async fn drag(&self, Parameters(params): Parameters<DragParams>) -> String {
-        match self
-            .drag_from_to(DragRequest {
-                from_element_id: params.from_element_id,
-                from_label: params.from_label.as_deref(),
-                from_x: params.from_x,
-                from_y: params.from_y,
-                to_element_id: params.to_element_id,
-                to_label: params.to_label.as_deref(),
-                to_x: params.to_x,
-                to_y: params.to_y,
-                dx: params.dx,
-                dy: params.dy,
-                button: params.button.as_deref(),
-                steps: params.steps,
-            })
-            .await
-        {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+        match self.drag_from_to(&params).await {
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
@@ -1573,25 +1442,15 @@ impl LuminaMcpServer {
         description = "Move the pointer over a UI element by element_id, label, or x/y (logical pixels in the window content area)"
     )]
     async fn hover(&self, Parameters(params): Parameters<HoverParams>) -> String {
-        match self
-            .hover_at(
-                params.element_id,
-                params.label.as_deref(),
-                params.x,
-                params.y,
-            )
-            .await
-        {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+        match self.hover_at(&params).await {
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
     #[tool(description = "Type a text string into the focused element")]
     async fn type_text(&self, Parameters(params): Parameters<TypeTextParams>) -> String {
         match self.type_string(&params.text).await {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
@@ -1599,12 +1458,8 @@ impl LuminaMcpServer {
         description = "Press a key: enter, tab, escape, space, backspace, delete, arrows, home/end/pageup/pagedown, f1-f12, or a single character. Pass optional `modifiers` ([\"shift\", \"ctrl\", \"alt\", \"cmd\"/\"meta\"/\"super\", \"primary\"]) for shortcut chords like Cmd+Z or Cmd+Shift+Z."
     )]
     async fn press_key(&self, Parameters(params): Parameters<PressKeyParams>) -> String {
-        match self
-            .press(&params.key, params.modifiers.as_deref().unwrap_or(&[]))
-            .await
-        {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+        match self.press(&params).await {
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
@@ -1612,19 +1467,8 @@ impl LuminaMcpServer {
         description = "Turn the mouse wheel by whole lines. Positive dy = up, positive dx = left. Give element_id, label, or x/y to scroll over a specific spot; otherwise the wheel turns wherever the pointer last was."
     )]
     async fn scroll(&self, Parameters(params): Parameters<ScrollParams>) -> String {
-        match self
-            .scroll_by(
-                params.dx,
-                params.dy,
-                params.element_id,
-                params.label.as_deref(),
-                params.x,
-                params.y,
-            )
-            .await
-        {
-            Ok(msg) => capitalize(&msg),
-            Err(e) => capitalize(&e),
+        match self.scroll_by(&params).await {
+            Ok(msg) | Err(msg) => capitalize(&msg),
         }
     }
 
@@ -1663,12 +1507,9 @@ impl LuminaMcpServer {
         description = "Capture render frame statistics. Returns draw calls, quad counts, CPU/GPU p50/p95/p99 timings, CPU phase breakdowns, damage area, and cache stats (when the app is built with `profiler`)."
     )]
     async fn get_frame_stats(&self, Parameters(params): Parameters<FrameStatsParams>) -> String {
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
-        }
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
         };
 
         let count = params.frame_count.unwrap_or(60);
@@ -1679,14 +1520,7 @@ impl LuminaMcpServer {
                 "No frame captures received (is the app sending them?)".to_string()
             }
             Ok(captures) => {
-                let mut report = format_frame_stats(&captures);
-                if let Some(ref path) = params.output_json_path {
-                    match write_captures_json(path, &captures) {
-                        Ok(n) => report.push_str(&format!("\nWrote {n} raw captures to {path}\n")),
-                        Err(e) => report.push_str(&format!("\nWarning: {e}\n")),
-                    }
-                }
-                report
+                format_frame_stats_with_export(&captures, params.output_json_path.as_deref())
             }
             Err(e) => format!("Frame capture error: {e}"),
         }
@@ -1706,12 +1540,9 @@ impl LuminaMcpServer {
             );
         }
 
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
-        }
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
         };
 
         match client
@@ -1732,12 +1563,9 @@ impl LuminaMcpServer {
         &self,
         Parameters(params): Parameters<TracingSnapshotParams>,
     ) -> String {
-        if let Err(e) = self.ensure_connected().await {
-            return format!("Error: {e}");
-        }
-        let client = self.ws_client.lock().await;
-        let Some(client) = client.as_ref() else {
-            return "Not connected".to_string();
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
         };
 
         let duration = Duration::from_millis(params.duration_ms.unwrap_or(1000));
@@ -1809,16 +1637,13 @@ impl LuminaMcpServer {
         let want_capture =
             params.capture_frames.unwrap_or(false) || params.output_json_path.is_some();
         let mut capture_rx = if want_capture {
-            if let Err(e) = self.ensure_connected().await {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Failed to connect before frame capture: {e}"
-                ))]));
-            }
-            let client = self.ws_client.lock().await;
-            let Some(client) = client.as_ref() else {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "Not connected",
-                )]));
+            let client = match self.connected_client().await {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Failed to connect before frame capture: {e}"
+                    ))]));
+                }
             };
             match client.start_frame_capture().await {
                 Ok(rx) => Some(rx),
@@ -1874,13 +1699,8 @@ impl LuminaMcpServer {
                     "Frame capture: no frames received during batch".to_string(),
                 ));
             } else {
-                let mut report = format_frame_stats(&captures);
-                if let Some(ref path) = params.output_json_path {
-                    match write_captures_json(path, &captures) {
-                        Ok(n) => report.push_str(&format!("\nWrote {n} raw captures to {path}\n")),
-                        Err(e) => report.push_str(&format!("\nWarning: {e}\n")),
-                    }
-                }
+                let report =
+                    format_frame_stats_with_export(&captures, params.output_json_path.as_deref());
                 contents.push(ContentBlock::text(report));
             }
         }
@@ -1915,7 +1735,16 @@ mod tests {
     fn deserialize_click_with_label() {
         let json = r#"{"action": "click", "label": "Submit"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::Click { label: Some(l), .. } if l == "Submit"));
+        assert!(matches!(
+            action,
+            BatchAction::Click(ClickParams {
+                target: ElementTarget {
+                    label: Some(ref l),
+                    ..
+                },
+                ..
+            }) if l == "Submit"
+        ));
     }
 
     #[test]
@@ -1924,21 +1753,25 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::Click {
-                element_id: Some(42),
+            BatchAction::Click(ClickParams {
+                target: ElementTarget {
+                    element_id: Some(42),
+                    ..
+                },
                 ..
-            }
+            })
         ));
     }
 
     #[test]
     fn deserialize_click_with_coordinates() {
-        let json = r#"{"action": "click", "x": 100.0, "y": 200.0}"#;
+        let json = r#"{"action": "click", "x": 100.0, "y": 200.0, "button": "right"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
         match action {
-            BatchAction::Click { x, y, .. } => {
-                assert_eq!(x, Some(100.0));
-                assert_eq!(y, Some(200.0));
+            BatchAction::Click(params) => {
+                assert_eq!(params.target.x, Some(100.0));
+                assert_eq!(params.target.y, Some(200.0));
+                assert_eq!(params.button.as_deref(), Some("right"));
             }
             _ => panic!("expected Click"),
         }
@@ -1950,10 +1783,12 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::Hover {
-                element_id: Some(7),
-                ..
-            }
+            BatchAction::Hover(HoverParams {
+                target: ElementTarget {
+                    element_id: Some(7),
+                    ..
+                }
+            })
         ));
     }
 
@@ -1961,7 +1796,10 @@ mod tests {
     fn deserialize_type_text() {
         let json = r#"{"action": "type_text", "text": "hello world"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::TypeText { ref text } if text == "hello world"));
+        assert!(matches!(
+            action,
+            BatchAction::TypeText(TypeTextParams { ref text }) if text == "hello world"
+        ));
     }
 
     #[test]
@@ -1970,10 +1808,10 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::PressKey {
+            BatchAction::PressKey(PressKeyParams {
                 ref key,
                 modifiers: None
-            } if key == "enter"
+            }) if key == "enter"
         ));
     }
 
@@ -1983,10 +1821,10 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::PressKey {
+            BatchAction::PressKey(PressKeyParams {
                 ref key,
                 modifiers: Some(ref m)
-            } if key == "z" && m == &["cmd", "shift"]
+            }) if key == "z" && m == &["cmd", "shift"]
         ));
     }
 
@@ -1997,27 +1835,26 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::Drag {
+            BatchAction::Drag(DragParams {
                 from_label: Some(ref l),
                 dx: Some(80.0),
                 dy: Some(0.0),
                 steps: Some(5),
                 ..
-            } if l == "Slider"
+            }) if l == "Slider"
         ));
     }
 
     #[test]
     fn format_tree_shows_focused_flag() {
-        let node = crate::protocol::WidgetSnapshot {
-            id: 7,
-            type_name: "TextField".into(),
-            label: Some("Name".into()),
-            bounds: [10.0, 20.0, 200.0, 32.0],
-            focused: Some(true),
-            ..Default::default()
-        };
+        let mut node = WidgetSnapshot::default();
+        node.id = 7;
+        node.type_name = "TextField".into();
+        node.label = Some("Name".into());
+        node.bounds = [10.0, 20.0, 200.0, 32.0];
+        node.focused = Some(true);
         let rendered = format_tree(&node, 0);
+        assert!(rendered.contains("Input"), "{rendered}");
         assert!(rendered.contains("[focused]"), "{rendered}");
     }
 
@@ -2035,17 +1872,10 @@ mod tests {
         let json = r#"{"action": "scroll", "dy": -3}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
         match action {
-            BatchAction::Scroll {
-                dx,
-                dy,
-                element_id,
-                label,
-                x,
-                y,
-            } => {
+            BatchAction::Scroll(ScrollParams { dx, dy, target }) => {
                 assert_eq!(dx, None);
                 assert_eq!(dy, Some(-3));
-                assert_eq!((element_id, label, x, y), (None, None, None, None));
+                assert_eq!(target, ElementTarget::default());
             }
             _ => panic!("expected Scroll"),
         }
@@ -2057,11 +1887,14 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::Scroll {
+            BatchAction::Scroll(ScrollParams {
                 dy: Some(2),
-                label: Some(ref l),
+                target: ElementTarget {
+                    label: Some(ref l),
+                    ..
+                },
                 ..
-            } if l == "List"
+            }) if l == "List"
         ));
     }
 
@@ -2069,7 +1902,7 @@ mod tests {
     fn deserialize_scroll_params_accept_a_position() {
         let json = r#"{"dy": 1, "x": 10.0, "y": 20.0}"#;
         let params: ScrollParams = serde_json::from_str(json).unwrap();
-        assert_eq!((params.x, params.y), (Some(10.0), Some(20.0)));
+        assert_eq!((params.target.x, params.target.y), (Some(10.0), Some(20.0)));
     }
 
     #[test]
@@ -2121,9 +1954,9 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::WaitForIdle {
+            BatchAction::WaitForIdle(WaitForIdleParams {
                 timeout_ms: Some(3000)
-            }
+            })
         ));
     }
 
@@ -2133,7 +1966,7 @@ mod tests {
         let action: BatchAction = serde_json::from_str(json).unwrap();
         assert!(matches!(
             action,
-            BatchAction::WaitForIdle { timeout_ms: None }
+            BatchAction::WaitForIdle(WaitForIdleParams { timeout_ms: None })
         ));
     }
 
@@ -2146,9 +1979,16 @@ mod tests {
                 interaction,
                 timeout_ms,
             } => {
-                assert!(
-                    matches!(*interaction, BatchAction::Click { label: Some(ref l), .. } if l == "Minify inspector")
-                );
+                assert!(matches!(
+                    *interaction,
+                    BatchAction::Click(ClickParams {
+                        target: ElementTarget {
+                            label: Some(ref l),
+                            ..
+                        },
+                        ..
+                    }) if l == "Minify inspector"
+                ));
                 assert_eq!(timeout_ms, None);
             }
             other => panic!("expected CheckContinuity, got {other:?}"),
@@ -2160,12 +2000,12 @@ mod tests {
         let server = LuminaMcpServer::new();
         for not_an_interaction in [
             BatchAction::ListElements {},
-            BatchAction::WaitForIdle { timeout_ms: None },
+            BatchAction::WaitForIdle(WaitForIdleParams { timeout_ms: None }),
             BatchAction::CheckContinuity {
-                interaction: Box::new(BatchAction::PressKey {
+                interaction: Box::new(BatchAction::PressKey(PressKeyParams {
                     key: "Tab".into(),
                     modifiers: None,
-                }),
+                })),
                 timeout_ms: None,
             },
         ] {
@@ -2282,12 +2122,12 @@ mod tests {
         }"#;
         let params: BatchParams = serde_json::from_str(json).unwrap();
         assert_eq!(params.actions.len(), 7);
-        assert!(matches!(params.actions[0], BatchAction::Click { .. }));
-        assert!(matches!(params.actions[1], BatchAction::TypeText { .. }));
-        assert!(matches!(params.actions[2], BatchAction::PressKey { .. }));
-        assert!(matches!(params.actions[3], BatchAction::TypeText { .. }));
-        assert!(matches!(params.actions[4], BatchAction::Click { .. }));
-        assert!(matches!(params.actions[5], BatchAction::WaitForIdle { .. }));
+        assert!(matches!(params.actions[0], BatchAction::Click(_)));
+        assert!(matches!(params.actions[1], BatchAction::TypeText(_)));
+        assert!(matches!(params.actions[2], BatchAction::PressKey(_)));
+        assert!(matches!(params.actions[3], BatchAction::TypeText(_)));
+        assert!(matches!(params.actions[4], BatchAction::Click(_)));
+        assert!(matches!(params.actions[5], BatchAction::WaitForIdle(_)));
         assert!(matches!(params.actions[6], BatchAction::Screenshot { .. }));
     }
 
@@ -2296,71 +2136,37 @@ mod tests {
     #[test]
     fn action_names_match_serde_tags() {
         let cases: Vec<(BatchAction, &str)> = vec![
+            (BatchAction::Click(ClickParams::default()), "click"),
             (
-                BatchAction::Click {
-                    element_id: None,
-                    label: None,
-                    x: None,
-                    y: None,
-                    button: None,
-                },
-                "click",
-            ),
-            (
-                BatchAction::Drag {
-                    from_element_id: None,
-                    from_label: None,
-                    from_x: None,
-                    from_y: None,
-                    to_element_id: None,
-                    to_label: None,
-                    to_x: None,
-                    to_y: None,
+                BatchAction::Drag(DragParams {
                     dx: Some(10.0),
                     dy: Some(0.0),
-                    button: None,
-                    steps: None,
-                },
+                    ..Default::default()
+                }),
                 "drag",
             ),
+            (BatchAction::Hover(HoverParams::default()), "hover"),
             (
-                BatchAction::Hover {
-                    element_id: None,
-                    label: None,
-                    x: None,
-                    y: None,
-                },
-                "hover",
-            ),
-            (
-                BatchAction::TypeText {
+                BatchAction::TypeText(TypeTextParams {
                     text: String::new(),
-                },
+                }),
                 "type_text",
             ),
             (
-                BatchAction::PressKey {
+                BatchAction::PressKey(PressKeyParams {
                     key: String::new(),
                     modifiers: None,
-                },
+                }),
                 "press_key",
             ),
-            (
-                BatchAction::Scroll {
-                    dx: None,
-                    dy: None,
-                    element_id: None,
-                    label: None,
-                    x: None,
-                    y: None,
-                },
-                "scroll",
-            ),
+            (BatchAction::Scroll(ScrollParams::default()), "scroll"),
             (
                 BatchAction::Resize {
-                    width: 1280.0,
-                    height: 800.0,
-                    timeout_ms: None,
+                    params: ResizeParams {
+                        width: 1280.0,
+                        height: 800.0,
+                        timeout_ms: None,
+                    },
                     wait_for_settle: None,
                 },
                 "resize",
@@ -2374,7 +2180,7 @@ mod tests {
                 "screenshot",
             ),
             (
-                BatchAction::WaitForIdle { timeout_ms: None },
+                BatchAction::WaitForIdle(WaitForIdleParams::default()),
                 "wait_for_idle",
             ),
             (BatchAction::ListElements {}, "list_elements"),
@@ -2405,12 +2211,143 @@ mod tests {
         assert!(matches!(
             action,
             BatchAction::Resize {
-                width,
-                height,
-                timeout_ms: None,
+                params: ResizeParams {
+                    width,
+                    height,
+                    timeout_ms: None,
+                },
                 wait_for_settle: Some(false),
             } if (width - 1024.0).abs() < 1e-3 && (height - 768.0).abs() < 1e-3
         ));
+    }
+
+    #[test]
+    fn mcp_param_schemas_flatten_element_target_and_preserve_drag_fields() {
+        let click_schema = serde_json::to_value(schemars::schema_for!(ClickParams)).unwrap();
+        let click_props = click_schema["properties"]
+            .as_object()
+            .expect("ClickParams should have top-level properties");
+        for key in ["element_id", "label", "x", "y", "button"] {
+            assert!(
+                click_props.contains_key(key),
+                "ClickParams schema missing `{key}`: {click_schema}"
+            );
+        }
+        assert!(!click_props.contains_key("target"));
+
+        let hover_schema = serde_json::to_value(schemars::schema_for!(HoverParams)).unwrap();
+        let hover_props = hover_schema["properties"]
+            .as_object()
+            .expect("HoverParams should have top-level properties");
+        for key in ["element_id", "label", "x", "y"] {
+            assert!(
+                hover_props.contains_key(key),
+                "HoverParams schema missing `{key}`: {hover_schema}"
+            );
+        }
+
+        let scroll_schema = serde_json::to_value(schemars::schema_for!(ScrollParams)).unwrap();
+        let scroll_props = scroll_schema["properties"]
+            .as_object()
+            .expect("ScrollParams should have top-level properties");
+        for key in ["dx", "dy", "element_id", "label", "x", "y"] {
+            assert!(
+                scroll_props.contains_key(key),
+                "ScrollParams schema missing `{key}`: {scroll_schema}"
+            );
+        }
+
+        let drag_schema = serde_json::to_value(schemars::schema_for!(DragParams)).unwrap();
+        let drag_props = drag_schema["properties"]
+            .as_object()
+            .expect("DragParams should have top-level properties");
+        for key in [
+            "from_element_id",
+            "from_label",
+            "from_x",
+            "from_y",
+            "to_element_id",
+            "to_label",
+            "to_x",
+            "to_y",
+            "dx",
+            "dy",
+            "button",
+            "steps",
+        ] {
+            assert!(
+                drag_props.contains_key(key),
+                "DragParams schema missing `{key}`: {drag_schema}"
+            );
+        }
+
+        // BatchAction schema also generates cleanly with flattened/referenced fields on variants.
+        let batch_schema = serde_json::to_value(schemars::schema_for!(BatchParams)).unwrap();
+        assert!(batch_schema["properties"]["actions"].is_object());
+        let batch_action_schema = serde_json::to_value(schemars::schema_for!(BatchAction)).unwrap();
+        let variants = batch_action_schema["oneOf"]
+            .as_array()
+            .expect("BatchAction schema should have oneOf variants");
+        assert!(
+            variants.iter().any(|v| {
+                v["properties"]["action"]["const"] == "click" && v["$ref"] == "#/$defs/ClickParams"
+            }),
+            "BatchAction Click schema missing ClickParams ref: {batch_action_schema}"
+        );
+        let defs_click = batch_action_schema["$defs"]["ClickParams"]["properties"]
+            .as_object()
+            .expect("ClickParams def should have properties");
+        for key in ["element_id", "label", "x", "y", "button"] {
+            assert!(
+                defs_click.contains_key(key),
+                "BatchAction ClickParams def missing `{key}`: {batch_action_schema}"
+            );
+        }
+        assert!(
+            variants.iter().any(|v| {
+                v["properties"]["action"]["const"] == "resize"
+                    && v["properties"]["width"].is_object()
+                    && v["properties"]["height"].is_object()
+                    && v["properties"]["wait_for_settle"].is_object()
+            }),
+            "BatchAction Resize schema missing flattened fields: {batch_action_schema}"
+        );
+    }
+
+    #[test]
+    fn format_tracing_snapshot_formats_span_and_event_fields() {
+        use crate::protocol::ProtocolMessage;
+        use std::collections::HashMap;
+
+        let mut fields = HashMap::new();
+        fields.insert("quads".into(), serde_json::json!(42));
+        let messages = vec![
+            ProtocolMessage::SpanOpen {
+                id: 1,
+                parent_id: None,
+                name: "render".into(),
+                target: "lumina::compositor".into(),
+                level: "INFO".into(),
+                fields: fields.clone(),
+                timestamp_us: 100,
+            },
+            ProtocolMessage::TracingEvent {
+                span_id: Some(1),
+                target: "lumina::compositor".into(),
+                level: "DEBUG".into(),
+                message: "drawn".into(),
+                fields,
+                timestamp_us: 200,
+            },
+            ProtocolMessage::SpanClose {
+                id: 1,
+                duration_us: 1500,
+            },
+        ];
+        let rendered = format_tracing_snapshot(&messages);
+        assert!(rendered.contains("SPAN render (lumina::compositor) {quads=42}"));
+        assert!(rendered.contains("drawn (lumina::compositor) {quads=42}"));
+        assert!(rendered.contains("render completed in 1.50ms"));
     }
 
     #[test]
