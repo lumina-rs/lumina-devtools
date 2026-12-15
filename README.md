@@ -1,128 +1,137 @@
 # Lumina DevTools
 
-Remote inspection and debugging for [Lumina](https://github.com/lumina-rs/lumina) UIs.
+Remote inspection, profiling, and automation transport for [Lumina](https://github.com/lumina-rs/lumina) UIs.
 
-Lumina DevTools bridges Lumina's built-in inspector to external tools over the network. Connect from Lumina Builder, a browser DevTools extension, or any tool that speaks the protocol — and get live widget tree inspection, property viewing, and element highlighting for any running Lumina app.
+Lumina DevTools bridges Lumina's in-process inspector, profiler, and tracing primitives to external tools over WebSocket or WASM. Connect from Lumina Builder, an AI agent via `lumina-mcp`, a browser DevTools extension, or any WebSocket client to inspect live widget trees, highlight elements bidirectionally, capture frame telemetry, and drive the UI without OS input automation.
 
 ## What it does
 
-- Expose a running Lumina app's widget tree to external tools via WebSocket
-- Stream layout changes and tree diffs in real time
-- Accept commands from tools to highlight, select, and edit widgets in the running app
-- Bridge to JavaScript for browser DevTools extensions (WASM targets)
+- **Live widget tree inspection** — streams full `WidgetSnapshot` trees (bounds, padding, margin, accessibility attributes, and focus) after every rendered frame while a client is connected, and builds no snapshots when nobody is connected
+- **Bidirectional highlight & selection** — accepts remote `Highlight`, `Select`, and `ClearSelection` commands and broadcasts `SelectionChanged` back to tools when the user picks elements in the running app
+- **Frame profiling & GPU debug overlays** — streams compositor `FrameCapture` + CPU/damage/text-cache `WireFrameProfile` telemetry (`get_frame_stats`) and switches GPU debug overlay modes (`debug-overlay` feature)
+- **Structured tracing forwarding** — forwards `tracing` spans and events (`TracingForwarder`) to connected tools
+- **Protocol-driven input, screenshots, and motion continuity** — replays pointer/wheel/keyboard input in window-content coordinates, reads back swapchain PNG screenshots, and checks motion continuity across interactions
+- **WASM bridge** — exports the inspector protocol to JavaScript via `wasm-bindgen` for browser DevTools extensions
 
 ## Quick Start
 
-Add `lumina-devtools` to your Lumina app:
+Apps built on `lumina-ui` with `--features devtools` start and wire `DevToolsServer` automatically, listening on port `9229` by default (configurable via `AppBuilder::devtools_port(port)` or the `LUMINA_DEVTOOLS_PORT` environment variable).
+
+For custom `lumina` apps integrating `lumina-devtools` directly:
 
 ```toml
 [dependencies]
 lumina-devtools = { path = "../lumina-devtools" }
 ```
 
-Start the devtools server in your app:
-
 ```rust
-use lumina_devtools::DevToolsServer;
+use lumina_devtools::{DevToolsServer, InjectedInput, InspectorCommand};
 
-// During setup:
+// During setup (starts the WebSocket server and installs TracingForwarder):
 let mut devtools = DevToolsServer::new(9229);
-devtools.start().expect("failed to start devtools server");
+devtools
+    .start_with_tracing()
+    .expect("failed to start devtools server");
+devtools.set_wake_hook(|| { /* wake idle event loop, e.g. window.request_redraw() */ });
 
-// At the top of each frame, before layout — replay input that tools
-// (such as the MCP server) injected, through your normal event path:
+// Top of each frame, before layout — replay tool-injected input and drain
+// remote inspector commands (Highlight, Select, ClearSelection, SetProperty):
 for input in devtools.drain_input(Some(&mut renderer)) {
     match input {
         InjectedInput::Window(event) => { /* your winit window_event handler */ }
-        InjectedInput::Text(event) => { renderer.dispatch_text_input(&mut view_tree, event); }
+        InjectedInput::Text(event) => {
+            renderer.dispatch_text_input(&mut view_tree, event);
+        }
     }
 }
+for cmd in devtools.drain_inspector_commands() {
+    match cmd {
+        InspectorCommand::Highlight { id } => { /* show hover box */ }
+        InspectorCommand::Select { id } => { /* show selection box */ }
+        InspectorCommand::ClearSelection => { /* clear highlight */ }
+        _ => {}
+    }
+}
+
+// When the user picks an element in-app (e.g. F12 inspector):
+devtools.broadcast_selection(selected_id);
 
 // After rendering:
 devtools.tick(&view_tree, Some(&mut renderer));
 ```
 
-Then connect from Lumina Builder (or any WebSocket client) at `ws://localhost:9229`.
+Then connect from Lumina Builder, `lumina-mcp`, or any WebSocket client at `ws://127.0.0.1:9229`.
 
 ## MCP server
 
-`lumina-mcp` (feature `mcp`) lets an AI agent launch, inspect, drive, and
-screenshot a Lumina app. Interaction never touches the OS input stack or
-needs the window's position on screen, so it works the same on Wayland, X11,
-macOS, and Windows:
+`lumina-mcp` (feature `mcp`) lets an AI agent launch, inspect, drive, profile, and screenshot a Lumina app. Interaction never touches the OS input stack or needs the window's position on screen, so it works the same on Wayland, X11, macOS, and Windows:
 
-- **Input** (`click`, `hover`, `type_text`, `press_key`, `scroll`) is sent
-  over the protocol in window-content coordinates and replayed by the app
-  through its own event path. A tool call returns once the app has
-  dispatched the input and rendered a frame.
-- **Window screenshots** are read back from the app's swapchain by the app
-  itself — exact window content, no decorations, no overlapping windows. If
-  the surface cannot be read back, the OS captures the screen instead,
-  cropped to the window where the platform reports a position.
-- **Full-screen screenshots** (`full_screen: true`) go through the OS. On
-  Linux the XDG desktop portal is asked first — it works on every Wayland
-  compositor and on X11 — then `spectacle` (KDE), `gnome-screenshot`,
-  `grim` (wlroots), and ImageMagick's `import` (X11) in turn. macOS uses
-  `screencapture`. The first portal use may show a permission prompt; if
-  nobody answers it within 15 seconds the fallbacks run.
-
-- **Continuity** (`check_continuity`) performs one interaction while the
-  app records where every view is painted on each frame, and reports each
-  region whose position, size, zoom, scroll or opacity jumped instead of
-  moving. A jump beside something that moved continuously is the design
-  guide's "a change moves as one thing" failure, found without anyone
-  watching for it. The report is text, so it is cheap to run after every
-  interaction a walkthrough makes.
+- **Launch & inspect** — `launch` (targets an `example`, `bin`, or default binary with optional `features`, `project_dir`, and `port` propagated via `LUMINA_DEVTOOLS_PORT`), `connect` (attaches to any `ws://` URL), `list_elements`, and `wait_for_idle`.
+- **Input & batching** — `click`, `drag`, `hover`, `type_text`, `press_key`, `scroll`, `resize`, and `batch` (multi-step sequences with optional `capture_frames: true` profiling). Input travels in window-content logical coordinates and is replayed through the app's own event path; each call returns once the app has dispatched the input and rendered a frame.
+- **Window screenshots** (`screenshot`) — read back from the app's swapchain by the app itself (exact window content, no decorations, no overlapping windows). If the surface cannot be read back, the OS captures the screen instead, cropped to the window where the platform reports a position.
+- **Full-screen screenshots** (`full_screen: true`) — captured through the OS. On Linux the XDG desktop portal is asked first (Wayland and X11), then `spectacle` (KDE), `gnome-screenshot`, `grim` (wlroots), and ImageMagick's `import` (X11) in turn. macOS uses `screencapture`. If the portal does not answer within 15 seconds, the fallbacks run.
+- **Continuity** (`check_continuity`) — performs one interaction while the app records where every view is painted on each frame, and reports each region whose position, size, zoom, scroll, or opacity jumped instead of moving. A jump beside something that moved continuously flags a visual discontinuity as plain text without needing screenshots.
+- **Profiling, overlays & tracing** — `get_frame_stats` (GPU/CPU phase percentiles, damage area, delta uploads, text-cache hit rate, plus optional raw JSONL dump), `set_debug_overlay` (`none`, `z_index`, `render_layer`, `material_id`, `wireframe`), and `get_tracing_snapshot` (buffered spans and events).
 
 Nothing X11-specific is required on Linux.
 
 ## Architecture
 
 ```
-Frontends (Lumina Builder, browser extension, CLI)
+Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
     │
     ▼
 lumina-devtools (this crate)
-├── protocol    ── JSON message types (transport-agnostic)
-├── websocket   ── WebSocket server on a background thread
-└── wasm_bridge ── wasm-bindgen exports for browser extensions
+├── protocol          ── transport-agnostic JSON message types
+├── websocket         ── background-thread WebSocket server (default port 9229)
+├── input_replay      ── expands SyntheticInput into winit/Lumina events
+├── tracing_forwarder ── tracing_subscriber Layer forwarding spans & events
+├── mcp               ── lumina-mcp binary for AI-driven inspection & testing
+└── wasm_bridge       ── wasm-bindgen exports for browser extensions (wasm32)
     │
     ▼
-lumina core (Inspector, ViewTree, InspectorData)
+lumina core (Inspector, ViewTree, InspectorData, ContinuityRecorder, FrameCapture)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the full architecture documentation.
 
 ## Protocol
 
-All messages are JSON. The protocol is intentionally small.
+All messages are JSON objects tagged by `"type"`.
 
 ### App → Tool
 
-- **Snapshot** — the full widget tree, after every rendered frame while a tool is connected
+- **Snapshot** — full widget tree after every rendered frame while a tool is connected (excluding internal highlight overlays)
+- **SelectionChanged** — element selection changed in the running app (`id: u64 | null`)
+- **FrameCapture** — per-frame compositor pass/GPU timing and optional CPU/damage/upload/text-cache `WireFrameProfile`
+- **SpanOpen** / **SpanClose** / **TracingEvent** — forwarded `tracing` spans and log events
 - **WindowInfo** — content-area size and scale (position too, where the platform exposes one)
 - **InputAck** — an `InjectInput` was replayed and a frame rendered, or rejected with a reason
-- **Screenshot** / **ScreenshotFailed** — the frame read back from the swapchain as PNG, or why it could not be
-- **ContinuityRecordingStarted** / **ContinuityReport** / **ContinuityFailed** — a continuity recording sampled its baseline; what it found; or why it could not report
+- **Screenshot** / **ScreenshotFailed** — swapchain frame read back as base64 PNG, or why it failed
+- **ContinuityRecordingStarted** / **ContinuityReport** / **ContinuityFailed** — continuity recording baseline ack, analysis report, or error
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty`, `Resize`, `RequestWindowInfo`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty` *(wire command reserved for live editing)*, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `QueryDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 
-See [docs/protocol.md](docs/protocol.md) for message format details and examples.
+See [docs/protocol.md](docs/protocol.md) for wire formats and examples.
 
 ## Features
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `websocket` | yes | WebSocket server for LAN/localhost inspection |
-| `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions |
-| `mcp` | no | `lumina-mcp` binary: MCP server for AI agents (launch, inspect, drive, screenshot) |
+| `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
+| `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
+| `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) |
+| `mcp` | no | `lumina-mcp` binary: MCP server for AI agents |
 
 ## Building
 
 ```bash
-cargo build
+cargo build                                  # default library (websocket)
+cargo build --release --features mcp --bin lumina-mcp
+cargo test --all-features
+cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
 
 Requires a sibling checkout of `lumina` at `../lumina`.

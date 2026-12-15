@@ -4,7 +4,7 @@ This document describes the JSON message format used between Lumina apps and ins
 
 ## Connection
 
-A Lumina app with devtools enabled listens on a WebSocket port (default `9229`). While a tool is connected, the app sends a full `Snapshot` after every frame it renders, so a tool always holds the current tree; tools send `Command` messages to interact with the app. A tool that connects wakes the app, and its first snapshot arrives with the next frame. With no tool connected the app builds no snapshots at all.
+A Lumina app with devtools enabled listens on a WebSocket port (default `9229`). While a tool is connected, the app sends a full `Snapshot` after every frame it renders, so a tool always holds the current tree; tools send `Command` messages to interact with the app. A tool that connects wakes the app, and its first snapshot arrives with the next frame. When the last tool disconnects, the server wakes the app so stale remote highlights clear immediately; with no tool connected the app builds no snapshots at all.
 
 The tree is not sent as diffs. A rebuild gives every view a new `id`, so a diff could not match the views of two frames, and building the snapshot is most of the cost of sending it.
 
@@ -14,7 +14,7 @@ Every message is a JSON object with a `"type"` field that determines the shape.
 
 ### Snapshot (App → Tool)
 
-Sent after every rendered frame while a tool is connected. `RequestSnapshot` wakes an idle app so one is sent.
+Sent after every rendered frame while a tool is connected. `RequestSnapshot` wakes an idle app so one is sent. Internal highlight overlays (`__devtools_highlight`, `__inspector_highlight`) are excluded so highlighting an element does not pollute the tree.
 
 ```json
 {
@@ -34,6 +34,8 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
         "bounds": [10.0, 10.0, 120.0, 40.0],
         "padding": [8.0, 16.0, 8.0, 16.0],
         "margin": [0.0, 0.0, 8.0, 0.0],
+        "role": "Button",
+        "label": "Save",
         "children": []
       }
     ]
@@ -41,7 +43,7 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
 }
 ```
 
-### Commands (Tool → App)
+### Inspection Commands (Tool → App)
 
 **RequestSnapshot** — ask for a full tree snapshot.
 
@@ -49,25 +51,25 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
 { "type": "Command", "method": "RequestSnapshot" }
 ```
 
-**Highlight** — temporarily highlight a node in the running app (hover effect).
+**Highlight** — temporarily highlight a node in the running app (hover box model).
 
 ```json
 { "type": "Command", "method": "Highlight", "id": 2 }
 ```
 
-**Select** — select a node (persistent highlight, log details).
+**Select** — select a node (persistent selection highlight, synced with the F12 inspector when enabled).
 
 ```json
 { "type": "Command", "method": "Select", "id": 2 }
 ```
 
-**ClearSelection** — clear the current highlight/selection.
+**ClearSelection** — clear the current remote highlight and selection.
 
 ```json
 { "type": "Command", "method": "ClearSelection" }
 ```
 
-**SetProperty** — change a property value on a node (live editing).
+**SetProperty** — change a property value on a node *(reserved in the wire protocol for future live editing)*.
 
 ```json
 {
@@ -81,7 +83,7 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
 
 ### SelectionChanged (App → Tool)
 
-Sent when the user selects or clears an element inside the running app (via the F12 inspector or one-shot remote picking).
+Sent when the user selects or clears an element inside the running app (via the F12 inspector panel or one-shot remote picking).
 
 ```json
 { "type": "SelectionChanged", "id": 2 }
@@ -89,6 +91,52 @@ Sent when the user selects or clears an element inside the running app (via the 
 
 ```json
 { "type": "SelectionChanged", "id": null }
+```
+
+### Input, Window & Screenshots
+
+**InjectInput** (Tool → App) / **InputAck** (App → Tool) — replays pointer (`PointerMove`, `PointerDown`, `PointerUp`, `Click`), `Scroll`, `KeyPress`, or `Text` input in window-content logical coordinates. `InputAck` carries the matching `seq` (and an optional `error` string if rejected) once the frame that dispatched the input has rendered.
+
+```json
+{ "type": "Command", "method": "InjectInput", "seq": 1, "input": { "input": "Click", "x": 64.0, "y": 24.0, "button": 0 } }
+{ "type": "InputAck", "seq": 1 }
+```
+
+**RequestWindowInfo** / **WindowInfo** & **Resize** — query the window content origin, physical size, and display scale factor, or request a new logical content size.
+
+```json
+{ "type": "Command", "method": "RequestWindowInfo" }
+{ "type": "WindowInfo", "content_x": 0, "content_y": 0, "content_width": 1600, "content_height": 1200, "scale_factor": 2.0 }
+{ "type": "Command", "method": "Resize", "width": 1024.0, "height": 768.0 }
+```
+
+**CaptureScreenshot** (Tool → App) / **Screenshot** or **ScreenshotFailed** (App → Tool) — reads back the next presented swapchain frame as base64-encoded PNG.
+
+```json
+{ "type": "Command", "method": "CaptureScreenshot" }
+{ "type": "Screenshot", "width": 1600, "height": 1200, "png_base64": "..." }
+```
+
+### Profiling, Debug Overlays & Tracing
+
+**EnableFrameCapture** / **DisableFrameCapture** (Tool → App) → **FrameCapture** (App → Tool) — toggles per-frame compositor pass/GPU timing streams, including optional `profile` (`WireFrameProfile`: CPU wall time, named phase spans, damage region count/area, delta buffer upload stats, and text-cache hits/misses when built with `profiler`).
+
+```json
+{ "type": "Command", "method": "EnableFrameCapture" }
+{ "type": "Command", "method": "DisableFrameCapture" }
+```
+
+**SetDebugOverlay** / **QueryDebugOverlay** (Tool → App) — switches the GPU compositor debug overlay (`"none"`, `"z_index"`, `"render_layer"`, `"material_id"`, `"wireframe"`; requires the `debug-overlay` feature).
+
+```json
+{ "type": "Command", "method": "SetDebugOverlay", "mode": "wireframe" }
+```
+
+**EnableTracing** / **DisableTracing** (Tool → App) → **SpanOpen**, **SpanClose**, **TracingEvent** (App → Tool) — toggles forwarding from `TracingForwarder`.
+
+```json
+{ "type": "Command", "method": "EnableTracing", "level": "debug", "target": "lumina::compositor" }
+{ "type": "Command", "method": "DisableTracing" }
 ```
 
 ### Continuity recording
@@ -149,6 +197,15 @@ result.
 | `padding` | `[f32; 4]` | Computed padding: `[top, right, bottom, left]` |
 | `margin` | `[f32; 4]` | Computed margin: `[top, right, bottom, left]` |
 | `children` | `WidgetSnapshot[]` | Child widgets |
+| `role` | `string?` | Semantic accessibility role (omitted for generic containers) |
+| `label` | `string?` | Explicit accessibility label |
+| `text` | `string?` | Rendered text content |
+| `value` | `string?` | Published value (masked to bullets for password fields) |
+| `disabled` | `bool?` | Present when disabled |
+| `expanded` | `bool?` | Expansion state (menus, accordions, tree rows) |
+| `selected` | `bool?` | Selection state (tabs, list items) |
+| `checked` | `bool?` | Checked state (checkboxes, toggles) |
+| `focused` | `bool?` | Present when the element currently holds keyboard focus |
 
 ## Port Convention
 
