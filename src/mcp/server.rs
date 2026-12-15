@@ -44,6 +44,9 @@ pub struct LaunchParams {
     /// (lumina vs lumina-ui vs lumina-builder) or a git worktree. If omitted,
     /// uses LUMINA_PROJECT_DIR or the default.
     pub project_dir: Option<String>,
+    /// DevTools WebSocket port override (propagated via `LUMINA_DEVTOOLS_PORT`).
+    /// When omitted, connects on the active URL (default `ws://127.0.0.1:9229`).
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1465,7 +1468,10 @@ impl LuminaMcpServer {
             .unwrap_or("default binary");
 
         let timeout = Duration::from_secs(params.timeout_secs.unwrap_or(30));
-        let url = self.ws_url.lock().await.clone();
+        let url = match params.port {
+            Some(port) => format!("ws://127.0.0.1:{port}"),
+            None => self.ws_url.lock().await.clone(),
+        };
 
         let mut launcher = self.launcher.lock().await;
         if launcher.is_running() {
@@ -1478,6 +1484,7 @@ impl LuminaMcpServer {
                 params.bin.as_deref(),
                 params.features.as_deref(),
                 params.project_dir.as_deref(),
+                params.port,
             )
             .await
         {
@@ -1492,6 +1499,7 @@ impl LuminaMcpServer {
         drop(launcher);
         match DevToolsClient::connect(&url).await {
             Ok(client) => {
+                *self.ws_url.lock().await = url.clone();
                 *self.ws_client.lock().await = Some(client);
                 format!("Launched {target_name} and connected at {url}")
             }

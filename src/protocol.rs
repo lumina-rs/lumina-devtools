@@ -346,6 +346,12 @@ pub enum ProtocolMessage {
     },
     /// A continuity recording could not be reported.
     ContinuityFailed { reason: String },
+    /// The inspected app's selected element changed (e.g. user picked an
+    /// element in the running app with the F12 inspector).
+    SelectionChanged {
+        /// Newly selected widget ID, or `None` when selection was cleared.
+        id: Option<u64>,
+    },
 }
 
 // =============================================================================
@@ -1077,5 +1083,26 @@ mod tests {
         assert!(is_valid_debug_overlay("material_id"));
         assert!(is_valid_debug_overlay("wireframe"));
         assert!(!is_valid_debug_overlay("invalid"));
+    }
+
+    #[test]
+    fn selection_changed_wire_format() {
+        let selected = ProtocolMessage::SelectionChanged { id: Some(42) };
+        let json = serde_json::to_string(&selected).unwrap();
+        assert_eq!(json, r#"{"type":"SelectionChanged","id":42}"#);
+        let back: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ProtocolMessage::SelectionChanged { id: Some(42) }
+        ));
+
+        let cleared = ProtocolMessage::SelectionChanged { id: None };
+        let json = serde_json::to_string(&cleared).unwrap();
+        assert_eq!(json, r#"{"type":"SelectionChanged","id":null}"#);
+        let back: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ProtocolMessage::SelectionChanged { id: None }
+        ));
     }
 }

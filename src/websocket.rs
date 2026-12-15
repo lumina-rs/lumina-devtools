@@ -121,6 +121,10 @@ pub struct DevToolsServer {
     /// Sequence numbers handed to the app since the last [`tick`](Self::tick);
     /// acknowledged there, once the frame that dispatched them has rendered.
     replayed_seqs: Mutex<Vec<u64>>,
+    /// Inspector commands (`Highlight`, `Select`, `ClearSelection`,
+    /// `SetProperty`, `RequestSnapshot`) preserved when [`drain_input`] or
+    /// [`tick`] drains the inbound command channel.
+    pending_inspector_commands: Mutex<VecDeque<InspectorCommand>>,
     /// The continuity recording a tool has started, sampled every
     /// [`tick`](Self::tick) until it asks for the report.
     continuity: Mutex<Option<ContinuityRecording>>,
@@ -152,6 +156,7 @@ impl DevToolsServer {
             wake_hook: Arc::new(Mutex::new(None)),
             pending_input: Mutex::new(VecDeque::new()),
             replayed_seqs: Mutex::new(Vec::new()),
+            pending_inspector_commands: Mutex::new(VecDeque::new()),
             continuity: Mutex::new(None),
         }
     }
@@ -396,10 +401,12 @@ impl DevToolsServer {
 
     /// Drains and handles all pending commands internally.
     ///
-    /// Frame capture, tracing, and debug overlay commands are handled
-    /// automatically. Core inspector commands (Highlight, Select, etc.)
-    /// are silently ignored — use [`process_commands`](Self::process_commands)
-    /// if you need to handle those.
+    /// Transport/server commands (frame capture, tracing, debug overlay,
+    /// resize, input injection, screenshots, continuity) are handled
+    /// automatically. Inspector commands (`Highlight`, `Select`,
+    /// `ClearSelection`, `SetProperty`, `RequestSnapshot`) are queued so the
+    /// app can consume them via [`drain_inspector_commands`](Self::drain_inspector_commands)
+    /// or [`process_commands`](Self::process_commands) without losing them.
     fn handle_commands(&self, mut renderer: Option<&mut lumina::Renderer>) {
         let Some(rx) = &self.inbound_rx else { return };
 
@@ -484,8 +491,49 @@ impl DevToolsServer {
                     }),
                 }
             }
-            _ => {} // RequestSnapshot, Highlight, Select, etc.
+            InspectorCommand::Highlight { .. }
+            | InspectorCommand::Select { .. }
+            | InspectorCommand::ClearSelection
+            | InspectorCommand::SetProperty { .. }
+            | InspectorCommand::RequestSnapshot => {
+                self.pending_inspector_commands
+                    .lock()
+                    .unwrap()
+                    .push_back(cmd);
+            }
+            InspectorCommand::QueryDebugOverlay => {}
         }
+    }
+
+    /// Drains queued inspector commands (`Highlight`, `Select`,
+    /// `ClearSelection`, `SetProperty`, `RequestSnapshot`) received since the
+    /// last call.
+    ///
+    /// Call this after [`drain_input`](Self::drain_input) or [`tick`](Self::tick),
+    /// which drain the inbound channel and preserve inspector commands here
+    /// rather than dropping them.
+    pub fn drain_inspector_commands(&self) -> Vec<InspectorCommand> {
+        self.pending_inspector_commands
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+
+    /// Returns the number of currently connected WebSocket clients.
+    pub fn connected_clients(&self) -> usize {
+        self.connected_clients.load(Ordering::Relaxed)
+    }
+
+    /// Broadcasts an element selection change (from the app's in-process
+    /// inspector) to all connected tools.
+    ///
+    /// Does nothing while no client is connected.
+    pub fn broadcast_selection(&self, id: Option<u64>) {
+        if self.connected_clients.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.send_message(&ProtocolMessage::SelectionChanged { id });
     }
 
     /// Returns the port this server listens on: the one it was created with,
@@ -519,8 +567,13 @@ impl DevToolsServer {
 
         let mut snapshot: WidgetSnapshot = view_tree.snapshot().into();
         // Merge overlay trees (open menus, dropdowns, tooltips, modals)
-        // so that list_elements sees all visible content.
+        // so that list_elements sees all visible content, while skipping
+        // internal inspector/devtools highlight overlays so highlighting an
+        // element never pollutes the snapshot tree.
         for layer in view_tree.overlays() {
+            if is_internal_highlight_overlay(&layer.key) {
+                continue;
+            }
             snapshot.children.push(layer.tree.snapshot().into());
         }
         if let Some(id) = focused_id {
@@ -541,8 +594,14 @@ impl DevToolsServer {
     /// Drains all pending commands from connected tools and passes each
     /// to the callback.
     ///
+    /// Also drains any inspector commands previously preserved by
+    /// [`drain_input`](Self::drain_input) or [`tick`](Self::tick).
     /// Call this once per frame in your render/event loop.
     pub fn process_commands(&self, mut callback: impl FnMut(InspectorCommand)) {
+        for cmd in self.drain_inspector_commands() {
+            callback(cmd);
+        }
+
         let Some(rx) = &self.inbound_rx else { return };
 
         loop {
@@ -684,6 +743,12 @@ impl Drop for DevToolsServer {
     }
 }
 
+/// Returns `true` for internal highlight overlays that should not appear in
+/// exported widget snapshots.
+fn is_internal_highlight_overlay(key: &str) -> bool {
+    matches!(key, "__devtools_highlight" | "__inspector_highlight")
+}
+
 /// Marks the widget whose ID matches `focused_id` in `node` or its subtree.
 fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
     if node.id == focused_id {
@@ -745,9 +810,14 @@ fn server_loop(
 
         // Snapshots stop while nobody is connected, so the last one goes
         // stale: a newcomer waits for a fresh one instead of starting from it.
-        connected.store(clients.len(), Ordering::Relaxed);
+        // Waking an idle app when the last client drops lets it clear any
+        // remote highlight overlay without waiting for the next OS event.
+        let had_clients = connected.swap(clients.len(), Ordering::Relaxed) > 0;
         if clients.is_empty() {
             last_snapshot = None;
+            if had_clients && let Some(hook) = wake_hook.lock().unwrap().as_ref() {
+                hook();
+            }
         }
 
         // Brief sleep to avoid busy-spinning
@@ -1125,10 +1195,14 @@ mod tests {
 
         drop(first);
         assert!(eventually(|| connected() == 0));
+        assert!(
+            eventually(|| wakes.load(Ordering::Relaxed) == 2),
+            "disconnecting the last tool wakes the app so stale highlights clear"
+        );
         server.broadcast_snapshot(&tree);
 
         let mut second = connect(server.port());
-        assert!(eventually(|| wakes.load(Ordering::Relaxed) == 2));
+        assert!(eventually(|| wakes.load(Ordering::Relaxed) == 3));
         assert_eq!(
             next_text(&mut second),
             None,
@@ -1167,5 +1241,112 @@ mod tests {
         assert_eq!(root.children[1].focused, None);
         assert_eq!(root.children[1].children[0].focused, Some(true));
         assert!(!mark_focused(&mut root, 99));
+    }
+
+    #[test]
+    fn drain_input_and_tick_preserve_inspector_commands() {
+        let (mut server, _rx) = capturing_server();
+        let (in_tx, in_rx) = mpsc::channel();
+        server.inbound_rx = Some(in_rx);
+        let tree = laid_out_tree();
+
+        in_tx.send(InspectorCommand::Highlight { id: 7 }).unwrap();
+        in_tx
+            .send(InspectorCommand::InjectInput {
+                seq: 1,
+                input: SyntheticInput::PointerMove { x: 4.0, y: 5.0 },
+            })
+            .unwrap();
+        in_tx.send(InspectorCommand::Select { id: 9 }).unwrap();
+
+        let injected = server.drain_input(None);
+        assert_eq!(injected.len(), 1);
+
+        in_tx.send(InspectorCommand::ClearSelection).unwrap();
+        in_tx
+            .send(InspectorCommand::SetProperty {
+                id: 9,
+                key: "text".into(),
+                value: "hi".into(),
+            })
+            .unwrap();
+        server.tick(&tree, None);
+
+        let drained = server.drain_inspector_commands();
+        assert_eq!(drained.len(), 4);
+        assert!(matches!(drained[0], InspectorCommand::Highlight { id: 7 }));
+        assert!(matches!(drained[1], InspectorCommand::Select { id: 9 }));
+        assert!(matches!(drained[2], InspectorCommand::ClearSelection));
+        assert!(matches!(
+            &drained[3],
+            InspectorCommand::SetProperty { id: 9, key, value } if key == "text" && value == "hi"
+        ));
+        assert!(server.drain_inspector_commands().is_empty());
+    }
+
+    #[test]
+    fn broadcast_selection_flows_only_to_connected_tools() {
+        let mut server = DevToolsServer::new(0);
+        server.start().expect("start");
+        assert_eq!(server.connected_clients(), 0);
+
+        // No client connected: broadcast is a no-op and never replayed later.
+        server.broadcast_selection(Some(1));
+
+        let mut client = connect(server.port());
+        assert!(eventually(|| server.connected_clients() == 1));
+        assert_eq!(next_text(&mut client), None);
+
+        server.broadcast_selection(Some(42));
+        let msg = next_text(&mut client).expect("selection message");
+        assert_eq!(msg, r#"{"type":"SelectionChanged","id":42}"#);
+
+        server.broadcast_selection(None);
+        let msg = next_text(&mut client).expect("clear selection message");
+        assert_eq!(msg, r#"{"type":"SelectionChanged","id":null}"#);
+
+        drop(client);
+        assert!(eventually(|| server.connected_clients() == 0));
+        server.stop();
+    }
+
+    #[test]
+    fn snapshot_excludes_internal_highlight_overlays_but_keeps_app_overlays() {
+        let (server, rx) = capturing_server();
+        server.connected_clients.store(1, Ordering::Relaxed);
+
+        let mut tree = laid_out_tree();
+        let make_overlay = |label: &str| {
+            let mut ov = ViewTree::new(
+                lumina::View::new()
+                    .label(label)
+                    .style(lumina::Style::new().width(50.0).height(30.0)),
+            )
+            .expect("overlay tree");
+            ov.compute_layout(200.0, 100.0).expect("overlay layout");
+            ov
+        };
+
+        tree.set_overlay(lumina::layout::OverlayLayer::new(
+            "modal-dialog",
+            make_overlay("Confirm Modal"),
+        ));
+        tree.set_overlay(lumina::layout::OverlayLayer::new(
+            "__devtools_highlight",
+            make_overlay("Remote Highlight"),
+        ));
+        tree.set_overlay(lumina::layout::OverlayLayer::new(
+            "__inspector_highlight",
+            make_overlay("Inspector Highlight"),
+        ));
+
+        server.broadcast_snapshot(&tree);
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 1);
+        let ProtocolMessage::Snapshot { root } = &messages[0] else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].label.as_deref(), Some("Confirm Modal"));
     }
 }

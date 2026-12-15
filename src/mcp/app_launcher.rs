@@ -66,13 +66,15 @@ impl AppLauncher {
     ///
     /// Specify `example` to run `cargo run --example <name>`, `bin` to run
     /// `cargo run --bin <name>`, or neither to run the crate's default binary.
-    /// Optionally pass cargo `features` to enable and a `project_dir` override.
+    /// Optionally pass cargo `features` to enable, a `project_dir` override,
+    /// and a `port` override (propagated via `LUMINA_DEVTOOLS_PORT`).
     pub async fn launch(
         &mut self,
         example: Option<&str>,
         bin: Option<&str>,
         features: Option<&str>,
         project_dir: Option<&str>,
+        port: Option<u16>,
     ) -> Result<(), LaunchError> {
         if self.child.is_some() {
             return Err(LaunchError::AlreadyRunning);
@@ -107,6 +109,9 @@ impl AppLauncher {
             .current_dir(&dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
+        if let Some(p) = port {
+            cmd.env("LUMINA_DEVTOOLS_PORT", p.to_string());
+        }
 
         // Create a new process group so we can kill cargo AND the example
         // binary it spawns (cargo run forks the example as a child process).

@@ -79,6 +79,18 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
 }
 ```
 
+### SelectionChanged (App → Tool)
+
+Sent when the user selects or clears an element inside the running app (via the F12 inspector or one-shot remote picking).
+
+```json
+{ "type": "SelectionChanged", "id": 2 }
+```
+
+```json
+{ "type": "SelectionChanged", "id": null }
+```
+
 ### Continuity recording
 
 A tool checks that an interaction moves the UI as one thing by recording
@@ -140,4 +152,6 @@ result.
 
 ## Port Convention
 
-Default port: **9229** (configurable). Matches the Node.js inspector port convention.
+Default port: **9229** (configurable via `DevToolsServer::new(port)`, `AppBuilder::devtools_port(port)`, or the `LUMINA_DEVTOOLS_PORT` environment variable, which overrides configured defaults at launch). Matches the Node.js inspector port convention.
+
+Internal highlight overlays (`__devtools_highlight` and `__inspector_highlight`) are omitted from `Snapshot` broadcasts so inspecting or highlighting an element does not pollute the exported tree.
