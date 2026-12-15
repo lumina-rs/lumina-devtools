@@ -69,16 +69,89 @@ Sent after every rendered frame while a tool is connected. `RequestSnapshot` wak
 { "type": "Command", "method": "ClearSelection" }
 ```
 
-**SetProperty** — change a property value on a node *(reserved in the wire protocol for future live editing)*.
+**RequestNodeStyle** — request the authored editable style properties and active live-override state for a single node (keeping per-frame `Snapshot` payloads lean).
+
+```json
+{ "type": "Command", "method": "RequestNodeStyle", "id": 2 }
+```
+
+**SetProperty** — apply a typed live-editing property patch to a node. Colors use sRGBA `[r, g, b, a]` in `0.0..=1.0`. Overrides apply immediately without a rebuild, persist across reactive rebuilds by stable key, and clear automatically when the last tool disconnects.
 
 ```json
 {
   "type": "Command",
   "method": "SetProperty",
   "id": 2,
-  "key": "text",
-  "value": "Cancel"
+  "property": { "field": "padding", "value": [8.0, 16.0, 8.0, 16.0] }
 }
+```
+
+```json
+{
+  "type": "Command",
+  "method": "SetProperty",
+  "id": 2,
+  "property": { "field": "width", "value": { "px": 240.0 } }
+}
+```
+
+**ClearProperty** — clear one live-editing override on a node, restoring its underlying base value.
+
+```json
+{
+  "type": "Command",
+  "method": "ClearProperty",
+  "id": 2,
+  "field": "padding"
+}
+```
+
+**ClearAllProperties** — clear every active live-editing override across the running app.
+
+```json
+{ "type": "Command", "method": "ClearAllProperties" }
+```
+
+### NodeStyle / NodeStyleNotFound (App → Tool)
+
+Sent in response to `RequestNodeStyle`, and pushed automatically after `SetProperty` or `ClearProperty` mutates the targeted node. `NodeStyleNotFound` is sent if `id` is no longer present in the live tree.
+
+```json
+{
+  "type": "NodeStyle",
+  "style": {
+    "id": 2,
+    "key_stability": "explicit",
+    "padding": [8.0, 16.0, 8.0, 16.0],
+    "margin": [0.0, 0.0, 8.0, 0.0],
+    "gap": 0.0,
+    "width": { "px": 120.0 },
+    "height": { "px": 40.0 },
+    "min_width": "auto",
+    "min_height": "auto",
+    "max_width": "auto",
+    "max_height": "auto",
+    "flex_direction": "row",
+    "justify_content": "center",
+    "align_items": "center",
+    "flex_grow": 0.0,
+    "flex_shrink": 1.0,
+    "background": [0.23, 0.51, 0.96, 1.0],
+    "border_width": 0.0,
+    "border_color": [0.0, 0.0, 0.0, 0.0],
+    "corner_radius": [6.0, 6.0, 6.0, 6.0],
+    "opacity": 1.0,
+    "text": "Save",
+    "font_size": 14.0,
+    "text_color": [1.0, 1.0, 1.0, 1.0],
+    "overridden_fields": ["padding"],
+    "total_override_count": 1
+  }
+}
+```
+
+```json
+{ "type": "NodeStyleNotFound", "id": 999 }
 ```
 
 ### SelectionChanged (App → Tool)

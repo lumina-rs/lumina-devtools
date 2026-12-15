@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 // Type aliases for lumina's core types
 use lumina::tools::InspectorCommand as LuminaCommand;
 use lumina::tools::WidgetSnapshot as LuminaSnapshot;
+pub use lumina::tools::{KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot};
 
 /// A serializable snapshot of a single widget and its subtree.
 ///
 /// Mirrors the data available from `lumina::Inspector::inspect()` and
 /// `ViewTree` query APIs, structured as a tree for transmission.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WidgetSnapshot {
     /// Unique identifier for this widget (from ViewId).
     pub id: u64,
@@ -212,6 +214,7 @@ pub enum SyntheticInput {
 /// Commands sent from tools to the inspected app.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method")]
+#[non_exhaustive]
 pub enum InspectorCommand {
     /// Request a full widget tree snapshot.
     RequestSnapshot,
@@ -221,8 +224,14 @@ pub enum InspectorCommand {
     Select { id: u64 },
     /// Clear the current highlight/selection.
     ClearSelection,
-    /// Set a property value on a node (live editing).
-    SetProperty { id: u64, key: String, value: String },
+    /// Request the editable style snapshot for a single inspected node.
+    RequestNodeStyle { id: u64 },
+    /// Apply a typed live-editing property override on a node.
+    SetProperty { id: u64, property: LiveProperty },
+    /// Clear one live-editing property override on a node, restoring its base value.
+    ClearProperty { id: u64, field: LivePropertyField },
+    /// Clear every active live-editing property override across the app.
+    ClearAllProperties,
     /// Start streaming frame capture data.
     EnableFrameCapture,
     /// Stop streaming frame capture data.
@@ -277,6 +286,7 @@ pub enum InspectorCommand {
 /// a response (snapshot from app), or an event (push notification from app).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[non_exhaustive]
 pub enum ProtocolMessage {
     /// Command from an external tool to the app.
     Command(InspectorCommand),
@@ -352,6 +362,13 @@ pub enum ProtocolMessage {
         /// Newly selected widget ID, or `None` when selection was cleared.
         id: Option<u64>,
     },
+    /// Authored editable style and active live-override state for a single
+    /// inspected node, sent in response to [`InspectorCommand::RequestNodeStyle`]
+    /// or after applying/clearing live overrides.
+    NodeStyle { style: LiveStyleSnapshot },
+    /// Response to [`InspectorCommand::RequestNodeStyle`] when `id` is no
+    /// longer present in the live tree (e.g. stale after a rebuild).
+    NodeStyleNotFound { id: u64 },
 }
 
 // =============================================================================
@@ -383,23 +400,23 @@ impl From<LuminaSnapshot> for WidgetSnapshot {
 
 impl From<WidgetSnapshot> for LuminaSnapshot {
     fn from(s: WidgetSnapshot) -> Self {
-        Self {
-            id: s.id,
-            type_name: s.type_name,
-            display_label: s.display_label,
-            bounds: s.bounds,
-            padding: s.padding,
-            margin: s.margin,
-            children: s.children.into_iter().map(Into::into).collect(),
-            role: s.role,
-            label: s.label,
-            text: s.text,
-            value: s.value,
-            disabled: s.disabled,
-            expanded: s.expanded,
-            selected: s.selected,
-            checked: s.checked,
-        }
+        let mut out = Self::default();
+        out.id = s.id;
+        out.type_name = s.type_name;
+        out.display_label = s.display_label;
+        out.bounds = s.bounds;
+        out.padding = s.padding;
+        out.margin = s.margin;
+        out.children = s.children.into_iter().map(Into::into).collect();
+        out.role = s.role;
+        out.label = s.label;
+        out.text = s.text;
+        out.value = s.value;
+        out.disabled = s.disabled;
+        out.expanded = s.expanded;
+        out.selected = s.selected;
+        out.checked = s.checked;
+        out
     }
 }
 
@@ -414,9 +431,10 @@ impl InspectorCommand {
             Self::Highlight { id } => Some(LuminaCommand::Highlight { id }),
             Self::Select { id } => Some(LuminaCommand::Select { id }),
             Self::ClearSelection => Some(LuminaCommand::ClearSelection),
-            Self::SetProperty { id, key, value } => {
-                Some(LuminaCommand::SetProperty { id, key, value })
-            }
+            Self::RequestNodeStyle { id } => Some(LuminaCommand::RequestNodeStyle { id }),
+            Self::SetProperty { id, property } => Some(LuminaCommand::SetProperty { id, property }),
+            Self::ClearProperty { id, field } => Some(LuminaCommand::ClearProperty { id, field }),
+            Self::ClearAllProperties => Some(LuminaCommand::ClearAllProperties),
             Self::EnableFrameCapture
             | Self::DisableFrameCapture
             | Self::SetDebugOverlay { .. }
@@ -440,9 +458,13 @@ impl From<LuminaCommand> for InspectorCommand {
             LuminaCommand::Highlight { id } => Self::Highlight { id },
             LuminaCommand::Select { id } => Self::Select { id },
             LuminaCommand::ClearSelection => Self::ClearSelection,
-            LuminaCommand::SetProperty { id, key, value } => Self::SetProperty { id, key, value },
+            LuminaCommand::RequestNodeStyle { id } => Self::RequestNodeStyle { id },
+            LuminaCommand::SetProperty { id, property } => Self::SetProperty { id, property },
+            LuminaCommand::ClearProperty { id, field } => Self::ClearProperty { id, field },
+            LuminaCommand::ClearAllProperties => Self::ClearAllProperties,
             LuminaCommand::RequestWindowInfo => Self::RequestWindowInfo,
             LuminaCommand::Resize { width, height } => Self::Resize { width, height },
+            _ => Self::RequestSnapshot,
         }
     }
 }
@@ -549,39 +571,24 @@ mod tests {
     use super::*;
 
     fn sample_snapshot() -> LuminaSnapshot {
-        LuminaSnapshot {
-            id: 1,
-            type_name: "Button".to_string(),
-            display_label: "Submit".to_string(),
-            bounds: [10.0, 20.0, 100.0, 40.0],
-            padding: [4.0, 8.0, 4.0, 8.0],
-            margin: [0.0; 4],
-            children: vec![LuminaSnapshot {
-                id: 2,
-                type_name: "Label".to_string(),
-                display_label: "Submit".to_string(),
-                bounds: [14.0, 24.0, 92.0, 32.0],
-                padding: [0.0; 4],
-                margin: [0.0; 4],
-                children: vec![],
-                role: None,
-                label: Some("Submit".to_string()),
-                text: Some("Submit".to_string()),
-                value: None,
-                disabled: None,
-                expanded: None,
-                selected: None,
-                checked: None,
-            }],
-            role: Some("Button".to_string()),
-            label: Some("Submit".to_string()),
-            text: None,
-            value: None,
-            disabled: None,
-            expanded: None,
-            selected: None,
-            checked: None,
-        }
+        let mut child = LuminaSnapshot::default();
+        child.id = 2;
+        child.type_name = "Label".to_string();
+        child.display_label = "Submit".to_string();
+        child.bounds = [14.0, 24.0, 92.0, 32.0];
+        child.label = Some("Submit".to_string());
+        child.text = Some("Submit".to_string());
+
+        let mut root = LuminaSnapshot::default();
+        root.id = 1;
+        root.type_name = "Button".to_string();
+        root.display_label = "Submit".to_string();
+        root.bounds = [10.0, 20.0, 100.0, 40.0];
+        root.padding = [4.0, 8.0, 4.0, 8.0];
+        root.children = vec![child];
+        root.role = Some("Button".to_string());
+        root.label = Some("Submit".to_string());
+        root
     }
 
     #[test]
@@ -617,11 +624,16 @@ mod tests {
             InspectorCommand::Highlight { id: 1 },
             InspectorCommand::Select { id: 2 },
             InspectorCommand::ClearSelection,
+            InspectorCommand::RequestNodeStyle { id: 3 },
             InspectorCommand::SetProperty {
                 id: 3,
-                key: "width".into(),
-                value: "100.0".into(),
+                property: LiveProperty::Width(lumina::Dimension::Px(100.0)),
             },
+            InspectorCommand::ClearProperty {
+                id: 3,
+                field: LivePropertyField::Width,
+            },
+            InspectorCommand::ClearAllProperties,
         ];
 
         for cmd in commands {

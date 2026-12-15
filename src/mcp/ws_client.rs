@@ -223,6 +223,8 @@ impl DevToolsClient {
                                 }
                             }
                             ProtocolMessage::SelectionChanged { .. }
+                            | ProtocolMessage::NodeStyle { .. }
+                            | ProtocolMessage::NodeStyleNotFound { .. }
                             | ProtocolMessage::Command(_) => {}
                         }
                     }

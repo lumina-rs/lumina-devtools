@@ -494,7 +494,10 @@ impl DevToolsServer {
             InspectorCommand::Highlight { .. }
             | InspectorCommand::Select { .. }
             | InspectorCommand::ClearSelection
+            | InspectorCommand::RequestNodeStyle { .. }
             | InspectorCommand::SetProperty { .. }
+            | InspectorCommand::ClearProperty { .. }
+            | InspectorCommand::ClearAllProperties
             | InspectorCommand::RequestSnapshot => {
                 self.pending_inspector_commands
                     .lock()
@@ -506,8 +509,8 @@ impl DevToolsServer {
     }
 
     /// Drains queued inspector commands (`Highlight`, `Select`,
-    /// `ClearSelection`, `SetProperty`, `RequestSnapshot`) received since the
-    /// last call.
+    /// `ClearSelection`, `RequestNodeStyle`, `SetProperty`, `ClearProperty`,
+    /// `ClearAllProperties`, `RequestSnapshot`) received since the last call.
     ///
     /// Call this after [`drain_input`](Self::drain_input) or [`tick`](Self::tick),
     /// which drain the inbound channel and preserve inspector commands here
@@ -534,6 +537,21 @@ impl DevToolsServer {
             return;
         }
         self.send_message(&ProtocolMessage::SelectionChanged { id });
+    }
+
+    /// Broadcasts the editable style snapshot for `id` (or
+    /// [`ProtocolMessage::NodeStyleNotFound`] if `id` is not in `view_tree`)
+    /// to all connected tools.
+    ///
+    /// Does nothing while no client is connected.
+    pub fn send_node_style(&self, view_tree: &ViewTree, id: u64) {
+        if self.connected_clients.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        match view_tree.live_style_snapshot(lumina::ViewId(id)) {
+            Some(style) => self.send_message(&ProtocolMessage::NodeStyle { style }),
+            None => self.send_message(&ProtocolMessage::NodeStyleNotFound { id }),
+        }
     }
 
     /// Returns the port this server listens on: the one it was created with,
@@ -1264,23 +1282,45 @@ mod tests {
 
         in_tx.send(InspectorCommand::ClearSelection).unwrap();
         in_tx
+            .send(InspectorCommand::RequestNodeStyle { id: 9 })
+            .unwrap();
+        in_tx
             .send(InspectorCommand::SetProperty {
                 id: 9,
-                key: "text".into(),
-                value: "hi".into(),
+                property: crate::LiveProperty::Text("hi".into()),
             })
             .unwrap();
+        in_tx
+            .send(InspectorCommand::ClearProperty {
+                id: 9,
+                field: crate::LivePropertyField::Text,
+            })
+            .unwrap();
+        in_tx.send(InspectorCommand::ClearAllProperties).unwrap();
         server.tick(&tree, None);
 
         let drained = server.drain_inspector_commands();
-        assert_eq!(drained.len(), 4);
+        assert_eq!(drained.len(), 7);
         assert!(matches!(drained[0], InspectorCommand::Highlight { id: 7 }));
         assert!(matches!(drained[1], InspectorCommand::Select { id: 9 }));
         assert!(matches!(drained[2], InspectorCommand::ClearSelection));
         assert!(matches!(
-            &drained[3],
-            InspectorCommand::SetProperty { id: 9, key, value } if key == "text" && value == "hi"
+            drained[3],
+            InspectorCommand::RequestNodeStyle { id: 9 }
         ));
+        assert!(matches!(
+            &drained[4],
+            InspectorCommand::SetProperty { id: 9, property }
+                if *property == crate::LiveProperty::Text("hi".into())
+        ));
+        assert!(matches!(
+            drained[5],
+            InspectorCommand::ClearProperty {
+                id: 9,
+                field: crate::LivePropertyField::Text,
+            }
+        ));
+        assert!(matches!(drained[6], InspectorCommand::ClearAllProperties));
         assert!(server.drain_inspector_commands().is_empty());
     }
 
@@ -1348,5 +1388,37 @@ mod tests {
         };
         assert_eq!(root.children.len(), 1);
         assert_eq!(root.children[0].label.as_deref(), Some("Confirm Modal"));
+    }
+
+    #[test]
+    fn send_node_style_emits_style_or_not_found() {
+        let (server, rx) = capturing_server();
+        server.connected_clients.store(1, Ordering::Relaxed);
+
+        let mut tree = laid_out_tree();
+        let root_id = tree.root().id();
+        assert!(tree.set_live_property(root_id, crate::LiveProperty::Opacity(0.6),));
+
+        server.send_node_style(&tree, root_id.0);
+        server.send_node_style(&tree, 999_999);
+
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 2);
+        match &messages[0] {
+            ProtocolMessage::NodeStyle { style } => {
+                assert_eq!(style.id, root_id.0);
+                assert!((style.opacity - 0.6).abs() < 1e-4);
+                assert_eq!(
+                    style.overridden_fields,
+                    vec![crate::LivePropertyField::Opacity]
+                );
+                assert_eq!(style.total_override_count, 1);
+            }
+            other => panic!("expected NodeStyle, got {other:?}"),
+        }
+        assert!(matches!(
+            messages[1],
+            ProtocolMessage::NodeStyleNotFound { id: 999_999 }
+        ));
     }
 }
