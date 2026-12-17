@@ -65,12 +65,14 @@ impl TargetRef<'_> {
     }
 }
 
+/// Parameters for the `connect` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ConnectParams {
     /// WebSocket URL (default: ws://127.0.0.1:9229).
     pub url: Option<String>,
 }
 
+/// Parameters for the `launch` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchParams {
     /// Name of a Lumina example to run (mutually exclusive with `bin`).
@@ -93,6 +95,7 @@ pub struct LaunchParams {
     pub port: Option<u16>,
 }
 
+/// Parameters for the `click` MCP tool.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ClickParams {
     /// Target element or coordinates to click.
@@ -103,6 +106,7 @@ pub struct ClickParams {
     pub button: Option<String>,
 }
 
+/// Parameters for the `drag` MCP tool.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct DragParams {
     /// Starting element ID.
@@ -163,6 +167,7 @@ impl DragParams {
     }
 }
 
+/// Parameters for the `hover` MCP tool.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct HoverParams {
     /// Target element or coordinates to hover over.
@@ -170,12 +175,14 @@ pub struct HoverParams {
     pub target: ElementTarget,
 }
 
+/// Parameters for the `type_text` MCP tool.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct TypeTextParams {
     /// The text string to type.
     pub text: String,
 }
 
+/// Parameters for the `press_key` MCP tool.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct PressKeyParams {
     /// Key name: enter, tab, escape, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, or a single character.
@@ -185,6 +192,7 @@ pub struct PressKeyParams {
     pub modifiers: Option<Vec<String>>,
 }
 
+/// Parameters for the `scroll` MCP tool.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ScrollParams {
     /// Horizontal wheel lines (positive = left, winit's convention).
@@ -198,6 +206,7 @@ pub struct ScrollParams {
     pub target: ElementTarget,
 }
 
+/// Parameters for the `screenshot` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotParams {
     /// Maximum image width in pixels. The image is downscaled (preserving
@@ -212,6 +221,7 @@ pub struct ScreenshotParams {
     pub full_screen: Option<bool>,
 }
 
+/// Parameters for the `resize` MCP tool.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 pub struct ResizeParams {
     /// Target window content width in logical pixels.
@@ -223,6 +233,7 @@ pub struct ResizeParams {
     pub timeout_ms: Option<u64>,
 }
 
+/// Parameters for the `wait_for_idle` MCP tool.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct WaitForIdleParams {
     /// Maximum wait time in milliseconds (default: 5000).
@@ -230,6 +241,7 @@ pub struct WaitForIdleParams {
     pub timeout_ms: Option<u64>,
 }
 
+/// Parameters for the `check_continuity` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckContinuityParams {
     /// The interaction to check: one `click`, `hover`, `type_text`,
@@ -240,6 +252,7 @@ pub struct CheckContinuityParams {
     pub timeout_ms: Option<u64>,
 }
 
+/// Parameters for the `get_frame_stats` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FrameStatsParams {
     /// Number of frames to capture (default: 60).
@@ -248,12 +261,14 @@ pub struct FrameStatsParams {
     pub output_json_path: Option<String>,
 }
 
+/// Parameters for the `set_debug_overlay` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetDebugOverlayParams {
     /// Mode: "none", "z_index", "render_layer", "material_id", "wireframe".
     pub mode: String,
 }
 
+/// Parameters for the `get_tracing_snapshot` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TracingSnapshotParams {
     /// Duration to capture in milliseconds (default: 1000).
@@ -264,6 +279,7 @@ pub struct TracingSnapshotParams {
     pub target: Option<String>,
 }
 
+/// One step inside a [`BatchParams`] sequence.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BatchAction {
@@ -283,30 +299,41 @@ pub enum BatchAction {
     /// Set `wait_for_settle` to `false` during live-resize profiling sweeps
     /// to fire the resize request without waiting for the WM size to settle.
     Resize {
+        /// Target dimensions and optional settle timeout.
         #[serde(flatten)]
         params: ResizeParams,
+        /// Whether to wait for the window manager size to settle (default: `true`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_for_settle: Option<bool>,
     },
     /// Take a screenshot (window only, no full_screen option).
     Screenshot {
+        /// Maximum output width in pixels (`0` disables downscaling; default: `800`).
         max_width: Option<u32>,
+        /// JPEG quality 1–100 (default: `75`).
         quality: Option<u8>,
+        /// Output format: `"jpeg"` (default) or `"png"`.
         format: Option<String>,
     },
     /// Wait for UI to settle.
     WaitForIdle(WaitForIdleParams),
     /// Perform one interaction and report what it moved discontinuously.
     CheckContinuity {
+        /// Interaction step (`click`, `drag`, `hover`, `type_text`, `press_key`, or `scroll`).
         interaction: Box<BatchAction>,
+        /// Maximum settle wait time in milliseconds (default: `5000`).
         timeout_ms: Option<u64>,
     },
     /// Get the element tree.
     ListElements {},
     /// Pause execution (capped at 5000ms).
-    Sleep { ms: u64 },
+    Sleep {
+        /// Milliseconds to sleep (clamped to `5000`).
+        ms: u64,
+    },
 }
 
+/// Parameters for the `batch` MCP tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchParams {
     /// Sequence of actions to execute in order.
@@ -358,6 +385,7 @@ fn parse_mouse_button(button: Option<&str>) -> Result<u8, String> {
     }
 }
 
+/// MCP server handling tool calls against a connected Lumina app.
 #[derive(Clone)]
 pub struct LuminaMcpServer {
     ws_client: Arc<Mutex<Option<DevToolsClient>>>,
@@ -373,6 +401,7 @@ impl Default for LuminaMcpServer {
 }
 
 impl LuminaMcpServer {
+    /// Creates a new disconnected [`LuminaMcpServer`] configured for the default devtools URL.
     pub fn new() -> Self {
         Self {
             ws_client: Arc::new(Mutex::new(None)),
@@ -416,17 +445,22 @@ impl LuminaMcpServer {
         &self,
         target: TargetRef<'_>,
     ) -> Result<Option<(f32, f32)>, String> {
-        if target.element_id.is_some() || target.label.is_some() {
-            let client = self.connected_client().await?;
-            let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
-            let el = match (target.element_id, target.label) {
-                (Some(id), _) => ws_client::find_element(&snapshot, id)
-                    .ok_or_else(|| format!("Element {id} not found"))?,
-                (None, Some(lbl)) => ws_client::find_element_by_label(&snapshot, lbl)
-                    .ok_or_else(|| format!("No element matching \"{lbl}\""))?,
-                (None, None) => unreachable!("guarded above"),
-            };
-            return Ok(Some(ws_client::element_center(&el.bounds)));
+        match (target.element_id, target.label) {
+            (Some(id), _) => {
+                let client = self.connected_client().await?;
+                let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
+                let el = ws_client::find_element(&snapshot, id)
+                    .ok_or_else(|| format!("Element {id} not found"))?;
+                return Ok(Some(ws_client::element_center(&el.bounds)));
+            }
+            (None, Some(lbl)) => {
+                let client = self.connected_client().await?;
+                let snapshot = client.get_snapshot().await.map_err(|e| e.to_string())?;
+                let el = ws_client::find_element_by_label(&snapshot, lbl)
+                    .ok_or_else(|| format!("No element matching \"{lbl}\""))?;
+                return Ok(Some(ws_client::element_center(&el.bounds)));
+            }
+            (None, None) => {}
         }
 
         match (target.x, target.y) {
@@ -949,24 +983,25 @@ impl LuminaMcpServer {
 
 fn format_tree(node: &WidgetSnapshot, indent: usize) -> String {
     let prefix = "  ".repeat(indent);
-    let b = &node.bounds;
+    let [bx, by, bw, bh] = node.bounds;
     let type_badge = WidgetSnapshot::abbreviate_type(&node.type_name);
 
     // Smart display label: prefer the a11y label, fall back to dimensions
     let display_label = match &node.label {
         Some(lbl) => lbl.clone(),
-        None => format_dims(b[2], b[3]),
+        None => format_dims(bw, bh),
     };
 
     let mut s = format!(
         "{prefix}[{}] {} \"{}\" @ ({:.0}, {:.0}, {:.0}x{:.0})",
-        node.id, type_badge, display_label, b[0], b[1], b[2], b[3],
+        node.id, type_badge, display_label, bx, by, bw, bh,
     );
 
-    // Text content hint — quoted, truncated to 24 chars
+    // Text content hint — quoted, truncated cleanly on a char boundary to 24 chars
     if let Some(text) = &node.text {
-        if text.len() > 24 {
-            s.push_str(&format!(" \"{}…\"", &text[..24]));
+        if let Some((cutoff, _)) = text.char_indices().nth(24) {
+            let head = text.get(..cutoff).unwrap_or(text);
+            s.push_str(&format!(" \"{head}…\""));
         } else {
             s.push_str(&format!(" \"{text}\""));
         }
@@ -1017,18 +1052,23 @@ fn format_dims(w: f32, h: f32) -> String {
 
 fn fmt_int(v: f32) -> String {
     if (v - v.round()).abs() < 0.1 {
-        format!("{}", v as i32)
+        format!("{:.0}", v.round())
     } else {
         format!("{:.1}", v)
     }
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
+    let Some(last_idx) = sorted.len().checked_sub(1) else {
         return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = (last_idx as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted
+        .get(idx)
+        .or_else(|| sorted.last())
+        .copied()
+        .unwrap_or(0.0)
 }
 
 fn summarize_us(samples: &[f64]) -> (f64, f64, f64, f64, f64, f64) {
@@ -2413,5 +2453,17 @@ mod tests {
         assert!(report.contains("Text cache:"));
         assert!(report.contains("hit_rate=90.0%"));
         assert!(report.contains("app:layout"));
+    }
+
+    #[test]
+    fn format_tree_truncates_multibyte_utf8_on_char_boundary() {
+        let mut node = WidgetSnapshot::default();
+        node.id = 7;
+        node.type_name = "Label".into();
+        // 23 ASCII bytes + 3-byte em-dash at byte 23..26 + trailing text:
+        // slicing `&text[..24]` previously panicked on a non-char boundary.
+        node.text = Some(format!("{}—trailing", "a".repeat(23)));
+        let rendered = format_tree(&node, 0);
+        assert!(rendered.contains(&format!("\"{}—…\"", "a".repeat(23))));
     }
 }

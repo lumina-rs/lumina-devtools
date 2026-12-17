@@ -75,6 +75,9 @@ jobs:
       # `cargo test` build can be full of warnings nobody sees.
       - run: cargo clippy --all-features --all-targets -- -D warnings
       - run: cargo test --all-features
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   # The feature sets no consumer compiles. `mcp` is the big one and the whole
   # point of the crate; `websocket` alone is the only combination lumina-ui

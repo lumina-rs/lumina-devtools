@@ -22,10 +22,15 @@ pub use lumina::tools::{
 /// Per-frame rendering performance data from the compositor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFrameCapture {
+    /// Monotonic frame index reported by the compositor.
     pub frame_number: u64,
+    /// Per-phase draw/instance breakdown for this frame.
     pub phases: Vec<WireCapturePhase>,
+    /// Total quads submitted this frame.
     pub quad_count: u32,
+    /// Total text regions submitted this frame.
     pub text_region_count: u32,
+    /// Number of render targets used this frame.
     pub render_target_count: u32,
     /// GPU timing from the previous frame (one frame delayed to avoid stalls).
     ///
@@ -61,34 +66,48 @@ pub struct WireFrameProfile {
 /// One named CPU phase span within a frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireCpuSpan {
+    /// Phase label (e.g., `"app:layout"`, `"compositor:prepare"`).
     pub label: String,
+    /// Elapsed CPU time for this span in microseconds.
     pub duration_us: f64,
 }
 
 /// Buffer delta-upload statistics for a single frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireDeltaUploadStats {
+    /// Total instances in the frame buffer.
     pub total_instances: u32,
+    /// Instances rewritten by the delta uploader this frame.
     pub dirty_instances: u32,
+    /// Total bytes written to GPU buffers this frame.
     pub bytes_uploaded: u64,
+    /// Whether the entire buffer was re-uploaded rather than patched incrementally.
     pub full_upload: bool,
 }
 
 /// Text instance cache hit/miss counters for a single frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireTextCacheStats {
+    /// Cache hits for unchanged text regions.
     pub hits: u64,
+    /// Cache misses requiring glyph re-shaping/re-emission.
     pub misses: u64,
+    /// Misses caused by stale/invalidated entries.
     pub stale_misses: u64,
+    /// Total entries currently resident in the text cache.
     pub entries: usize,
 }
 
 /// A single render phase within a frame capture.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireCapturePhase {
+    /// Name of the render phase.
     pub name: String,
+    /// Number of draw calls issued in this phase.
     pub draw_calls: u32,
+    /// Number of primitive instances drawn in this phase.
     pub instances: u32,
+    /// Render target dimensions `(width, height)` in physical pixels.
     pub render_target_size: (u32, u32),
     /// GPU execution time for this phase in microseconds.
     ///
@@ -129,22 +148,52 @@ pub struct WireGpuPassTiming {
 #[serde(tag = "input")]
 pub enum SyntheticInput {
     /// Move the pointer to a position.
-    PointerMove { x: f32, y: f32 },
+    PointerMove {
+        /// X coordinate in logical window-content pixels.
+        x: f32,
+        /// Y coordinate in logical window-content pixels.
+        y: f32,
+    },
     /// Move the pointer to a position and press a button
     /// (0 = left, 1 = right, 2 = middle, 3 = back, 4 = forward).
-    PointerDown { x: f32, y: f32, button: u8 },
+    PointerDown {
+        /// X coordinate in logical window-content pixels.
+        x: f32,
+        /// Y coordinate in logical window-content pixels.
+        y: f32,
+        /// Mouse button index (`0` = left, `1` = right, `2` = middle, `3` = back, `4` = forward).
+        button: u8,
+    },
     /// Move the pointer to a position and release a button.
-    PointerUp { x: f32, y: f32, button: u8 },
+    PointerUp {
+        /// X coordinate in logical window-content pixels.
+        x: f32,
+        /// Y coordinate in logical window-content pixels.
+        y: f32,
+        /// Mouse button index (`0` = left, `1` = right, `2` = middle, `3` = back, `4` = forward).
+        button: u8,
+    },
     /// Move, press, and release: a full click at a position.
-    Click { x: f32, y: f32, button: u8 },
+    Click {
+        /// X coordinate in logical window-content pixels.
+        x: f32,
+        /// Y coordinate in logical window-content pixels.
+        y: f32,
+        /// Mouse button index (`0` = left, `1` = right, `2` = middle, `3` = back, `4` = forward).
+        button: u8,
+    },
     /// Turn the mouse wheel by whole lines, in winit's `LineDelta`
     /// convention: positive `lines_y` scrolls up, positive `lines_x` scrolls
     /// left. When a position is given the pointer moves there first;
     /// otherwise the wheel turns wherever the pointer last was.
     Scroll {
+        /// Optional target X in logical window-content pixels.
         x: Option<f32>,
+        /// Optional target Y in logical window-content pixels.
         y: Option<f32>,
+        /// Horizontal scroll delta in lines (positive = left).
         lines_x: f32,
+        /// Vertical scroll delta in lines (positive = up).
         lines_y: f32,
     },
     /// Press and release one key by name: `enter`, `tab`, `escape`, `space`,
@@ -152,12 +201,17 @@ pub enum SyntheticInput {
     /// `f1`–`f12`, or a single character, with optional modifiers (`shift`,
     /// `ctrl`, `alt`, `cmd`/`meta`/`super`, `primary`).
     KeyPress {
+        /// Key name or single character to press.
         key: String,
+        /// Optional modifier names held during the press.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<String>,
     },
     /// Type a string, one character event per character.
-    Text { text: String },
+    Text {
+        /// UTF-8 text to dispatch as character events.
+        text: String,
+    },
 }
 
 /// Generates [`InspectorCommand`] together with bidirectional conversions to
@@ -253,17 +307,36 @@ define_inspector_commands! {
         /// Request a full widget tree snapshot.
         RequestSnapshot,
         /// Highlight a node in the running app's inspector overlay.
-        Highlight { id: u64 },
+        Highlight {
+            /// Target widget ID.
+            id: u64,
+        },
         /// Select a node (persistent highlight + log info).
-        Select { id: u64 },
+        Select {
+            /// Target widget ID.
+            id: u64,
+        },
         /// Clear the current highlight/selection.
         ClearSelection,
         /// Request the editable style snapshot for a single inspected node.
-        RequestNodeStyle { id: u64 },
+        RequestNodeStyle {
+            /// Target widget ID.
+            id: u64,
+        },
         /// Apply a typed live-editing property override on a node.
-        SetProperty { id: u64, property: LiveProperty },
+        SetProperty {
+            /// Target widget ID.
+            id: u64,
+            /// Typed property value to apply.
+            property: LiveProperty,
+        },
         /// Clear one live-editing property override on a node, restoring its base value.
-        ClearProperty { id: u64, field: LivePropertyField },
+        ClearProperty {
+            /// Target widget ID.
+            id: u64,
+            /// Property field whose override should be cleared.
+            field: LivePropertyField,
+        },
         /// Clear every active live-editing property override across the app.
         ClearAllProperties,
         /// Request the window's position and content area size.
@@ -286,12 +359,17 @@ define_inspector_commands! {
         /// Stop streaming frame capture data.
         DisableFrameCapture,
         /// Set the GPU debug overlay mode.
-        SetDebugOverlay { mode: String },
+        SetDebugOverlay {
+            /// Debug overlay mode name (`"none"`, `"z_index"`, `"render_layer"`, `"material_id"`, `"wireframe"`).
+            mode: String,
+        },
         /// Query the current debug overlay mode.
         QueryDebugOverlay,
         /// Start forwarding tracing spans and events.
         EnableTracing {
+            /// Minimum tracing level name (e.g. `"debug"`, `"info"`).
             level: String,
+            /// Optional target prefix filter (e.g. `"lumina"`).
             target: Option<String>,
         },
         /// Stop forwarding tracing data.
@@ -299,7 +377,12 @@ define_inspector_commands! {
         /// Replay input into the app. The app answers with
         /// [`ProtocolMessage::InputAck`] carrying the same `seq` once the input
         /// has been dispatched and a frame rendered.
-        InjectInput { seq: u64, input: SyntheticInput },
+        InjectInput {
+            /// Caller-chosen sequence number echoed in [`ProtocolMessage::InputAck`].
+            seq: u64,
+            /// Input event to replay.
+            input: SyntheticInput,
+        },
         /// Capture the window's next presented frame. The app answers with
         /// [`ProtocolMessage::Screenshot`] or [`ProtocolMessage::ScreenshotFailed`].
         CaptureScreenshot,
@@ -328,21 +411,36 @@ pub enum ProtocolMessage {
     /// Command from an external tool to the app.
     Command(InspectorCommand),
     /// Full tree snapshot from the app.
-    Snapshot { root: WidgetSnapshot },
+    Snapshot {
+        /// Root node of the captured widget tree.
+        root: WidgetSnapshot,
+    },
     /// Per-frame render performance data.
     FrameCapture(WireFrameCapture),
     /// A tracing span was opened.
     SpanOpen {
+        /// Unique wire span identifier.
         id: u64,
+        /// Parent wire span identifier, if nested.
         parent_id: Option<u64>,
+        /// Span name.
         name: String,
+        /// Tracing target module path.
         target: String,
+        /// Tracing severity level string.
         level: String,
+        /// Recorded key/value fields on the span.
         fields: HashMap<String, serde_json::Value>,
+        /// Microseconds since tracing session start.
         timestamp_us: u64,
     },
     /// A tracing span was closed.
-    SpanClose { id: u64, duration_us: u64 },
+    SpanClose {
+        /// Wire span identifier matching the earlier [`ProtocolMessage::SpanOpen`].
+        id: u64,
+        /// Span lifetime in microseconds.
+        duration_us: u64,
+    },
     /// Window position and content area information.
     WindowInfo {
         /// Screen X of the content area's top-left corner.
@@ -358,11 +456,17 @@ pub enum ProtocolMessage {
     },
     /// A tracing event (log message within a span).
     TracingEvent {
+        /// Active enclosing wire span ID, if any.
         span_id: Option<u64>,
+        /// Tracing target module path.
         target: String,
+        /// Tracing severity level string.
         level: String,
+        /// Event message text.
         message: String,
+        /// Additional structured key/value fields on the event.
         fields: HashMap<String, serde_json::Value>,
+        /// Microseconds since tracing session start.
         timestamp_us: u64,
     },
     /// Injected input was dispatched (and a frame rendered), or rejected.
@@ -384,15 +488,22 @@ pub enum ProtocolMessage {
     },
     /// The app could not read its frame back (no renderer, or the surface
     /// does not support readback).
-    ScreenshotFailed { reason: String },
+    ScreenshotFailed {
+        /// Human-readable reason the capture failed.
+        reason: String,
+    },
     /// A continuity recording has sampled its baseline frame.
     ContinuityRecordingStarted,
     /// What a continuity recording found.
     ContinuityReport {
+        /// Continuity analysis report over the recorded frames.
         report: lumina::tools::ContinuityReport,
     },
     /// A continuity recording could not be reported.
-    ContinuityFailed { reason: String },
+    ContinuityFailed {
+        /// Human-readable reason continuity recording failed.
+        reason: String,
+    },
     /// The inspected app's selected element changed (e.g. user picked an
     /// element in the running app with the F12 inspector).
     SelectionChanged {
@@ -402,10 +513,16 @@ pub enum ProtocolMessage {
     /// Authored editable style and active live-override state for a single
     /// inspected node, sent in response to [`InspectorCommand::RequestNodeStyle`]
     /// or after applying/clearing live overrides.
-    NodeStyle { style: LiveStyleSnapshot },
+    NodeStyle {
+        /// Style snapshot for the requested node.
+        style: LiveStyleSnapshot,
+    },
     /// Response to [`InspectorCommand::RequestNodeStyle`] when `id` is no
     /// longer present in the live tree (e.g. stale after a rebuild).
-    NodeStyleNotFound { id: u64 },
+    NodeStyleNotFound {
+        /// Widget ID that could not be found.
+        id: u64,
+    },
 }
 
 // =============================================================================

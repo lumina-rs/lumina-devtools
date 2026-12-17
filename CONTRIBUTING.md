@@ -31,7 +31,7 @@ The wire types are defined in Lumina (`src/tools/inspector_protocol.rs`) and re-
 ## Code Standards
 
 - **No unsafe code.** Nothing here needs it.
-- **No panics in library paths.** The server runs inside someone else's app; a malformed message from a tool must be rejected with a reason, never unwrapped. The exceptions are a poisoned mutex, which means another thread already panicked, startup of the `lumina-mcp` binary, and tests.
+- **No panics in library paths.** `unwrap_used`, `expect_used`, `panic`, and `indexing_slicing` are denied in `Cargo.toml` (tests opt out via `clippy.toml`). The server runs inside someone else's app; a malformed message from a tool must be rejected with a reason, never unwrapped, and mutex locks recover cleanly via `PoisonError::into_inner`.
 - **Comments explain why, not what.** Keep platform quirks and ordering invariants — the screenshot fallback chain and the input-replay limits are full of them — and drop narration.
 - **No unused code** — delete it, don't comment it out.
 - **Document public items.** The crate is consumed by tool authors who will only ever see the rustdoc.
@@ -43,8 +43,9 @@ Run what your change touches:
 ```bash
 cargo test                                  # protocol, replay, and server tests
 cargo test --features mcp                   # MCP server tests
-cargo clippy --all-features -- -D warnings
+cargo clippy --all-features --all-targets -- -D warnings
 cargo fmt --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
 

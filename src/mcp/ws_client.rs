@@ -64,14 +64,18 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-/// Shared state for the WebSocket connection.
-/// Window content origin and size from the app.
+/// Window content origin and size reported by the app.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowInfo {
+    /// Screen X of the content area's top-left corner, in physical pixels.
     pub content_x: i32,
+    /// Screen Y of the content area's top-left corner, in physical pixels.
     pub content_y: i32,
+    /// Content area width in physical pixels.
     pub content_width: u32,
+    /// Content area height in physical pixels.
     pub content_height: u32,
+    /// Physical pixels per logical pixel on the window's display.
     pub scale_factor: f64,
 }
 
@@ -577,9 +581,10 @@ fn find_element_by_predicate<'a>(
     None
 }
 
-/// Returns the center point of a widget's bounds [x, y, w, h].
+/// Returns the center point of a widget's bounds `[x, y, w, h]`.
 pub fn element_center(bounds: &[f32; 4]) -> (f32, f32) {
-    (bounds[0] + bounds[2] / 2.0, bounds[1] + bounds[3] / 2.0)
+    let [x, y, w, h] = *bounds;
+    (x + w / 2.0, y + h / 2.0)
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use tracing::field::{Field, Visit};
@@ -141,23 +141,23 @@ impl TracingForwarder {
     /// Only spans/events whose target starts with this prefix will be forwarded.
     /// Pass `None` to forward all targets.
     pub fn set_target_filter(&self, target: Option<String>) {
-        *self.target_filter.lock().unwrap() = target;
+        *lock_unpoisoned(&self.target_filter) = target;
     }
 
     /// Sets the minimum tracing level to forward.
     pub fn set_min_level(&self, level: tracing::Level) {
-        *self.min_level.lock().unwrap() = level;
+        *lock_unpoisoned(&self.min_level) = level;
     }
 
     fn should_forward(&self, target: &str, level: &tracing::Level) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
-        let min = *self.min_level.lock().unwrap();
+        let min = *lock_unpoisoned(&self.min_level);
         if *level > min {
             return false;
         }
-        if let Some(ref prefix) = *self.target_filter.lock().unwrap()
+        if let Some(ref prefix) = *lock_unpoisoned(&self.target_filter)
             && !target.starts_with(prefix.as_str())
         {
             return false;
@@ -166,7 +166,7 @@ impl TracingForwarder {
     }
 
     fn timestamp_us(&self) -> u64 {
-        self.session_start.elapsed().as_micros() as u64
+        u64::try_from(self.session_start.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     fn next_id(&self) -> u64 {
@@ -226,7 +226,8 @@ where
         if let Some(span) = ctx.span(&id)
             && let Some(data) = span.extensions().get::<SpanData>()
         {
-            let duration_us = data.opened_at.elapsed().as_micros() as u64;
+            let duration_us =
+                u64::try_from(data.opened_at.elapsed().as_micros()).unwrap_or(u64::MAX);
             self.send(&ProtocolMessage::SpanClose {
                 id: data.wire_id,
                 duration_us,
@@ -256,6 +257,10 @@ where
             timestamp_us: self.timestamp_us(),
         });
     }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

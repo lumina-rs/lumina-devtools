@@ -188,7 +188,7 @@ impl AppLauncher {
         // Return the last few lines — the most relevant error info.
         let lines: Vec<&str> = text.lines().collect();
         let start = lines.len().saturating_sub(10);
-        lines[start..].join("\n")
+        lines.get(start..).unwrap_or(&[]).join("\n")
     }
 
     /// Kills the running app and its entire process group.

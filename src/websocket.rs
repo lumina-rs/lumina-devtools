@@ -42,7 +42,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -172,7 +172,7 @@ impl DevToolsServer {
     /// and cheap; `request_redraw` is both. May be set before or after
     /// [`start`](Self::start).
     pub fn set_wake_hook(&self, hook: impl Fn() + Send + 'static) {
-        *self.wake_hook.lock().unwrap() = Some(Box::new(hook));
+        *lock_unpoisoned(&self.wake_hook) = Some(Box::new(hook));
     }
 
     /// Starts the WebSocket server on a background thread.
@@ -181,7 +181,7 @@ impl DevToolsServer {
     /// Returns an error if the port is already in use or the server
     /// is already running.
     pub fn start(&mut self) -> Result<(), DevToolsError> {
-        if *self.running.lock().unwrap() {
+        if *lock_unpoisoned(&self.running) {
             return Err(DevToolsError::AlreadyRunning);
         }
 
@@ -202,7 +202,7 @@ impl DevToolsServer {
         self.outbound_tx = Some(outbound_tx);
         self.inbound_rx = Some(inbound_rx);
 
-        *self.running.lock().unwrap() = true;
+        *lock_unpoisoned(&self.running) = true;
         let running = Arc::clone(&self.running);
         let connected = Arc::clone(&self.connected_clients);
         let wake_hook = Arc::clone(&self.wake_hook);
@@ -245,7 +245,9 @@ impl DevToolsServer {
     pub fn start_with_tracing(&mut self) -> Result<(), DevToolsError> {
         self.start()?;
 
-        let trace_tx = self.tracing_sync_sender(4096).expect("server just started");
+        let trace_tx = self
+            .try_tracing_sync_sender(4096)
+            .map_err(DevToolsError::BindFailed)?;
         let enabled_flag = self.tracing_enabled_flag();
         let forwarder = crate::TracingForwarder::new(trace_tx, enabled_flag);
 
@@ -302,7 +304,7 @@ impl DevToolsServer {
     /// recording. Runs after commands are handled, so a start handled this
     /// frame takes this frame as its baseline and a stop includes it.
     fn record_continuity(&self, view_tree: &ViewTree) {
-        let mut slot = self.continuity.lock().unwrap();
+        let mut slot = lock_unpoisoned(&self.continuity);
         let Some(recording) = slot.as_mut() else {
             return;
         };
@@ -346,13 +348,13 @@ impl DevToolsServer {
             .map(|r| f64::from(r.scale_factor()))
             .unwrap_or(1.0);
 
-        let queued: Vec<_> = self.pending_input.lock().unwrap().drain(..).collect();
+        let queued: Vec<_> = lock_unpoisoned(&self.pending_input).drain(..).collect();
         let mut events = Vec::new();
         for (seq, input) in queued {
             match input_replay::expand(&input, scale_factor) {
                 Ok(expanded) => {
                     events.extend(expanded);
-                    self.replayed_seqs.lock().unwrap().push(seq);
+                    lock_unpoisoned(&self.replayed_seqs).push(seq);
                 }
                 Err(reason) => self.send_message(&ProtocolMessage::InputAck {
                     seq,
@@ -382,7 +384,7 @@ impl DevToolsServer {
     }
 
     fn ack_replayed_input(&self) {
-        let seqs: Vec<u64> = self.replayed_seqs.lock().unwrap().drain(..).collect();
+        let seqs: Vec<u64> = lock_unpoisoned(&self.replayed_seqs).drain(..).collect();
         for seq in seqs {
             self.send_message(&ProtocolMessage::InputAck { seq, error: None });
         }
@@ -468,7 +470,7 @@ impl DevToolsServer {
                 }
             }
             InspectorCommand::InjectInput { seq, input } => {
-                self.pending_input.lock().unwrap().push_back((seq, input));
+                lock_unpoisoned(&self.pending_input).push_back((seq, input));
             }
             InspectorCommand::CaptureScreenshot => match renderer {
                 Some(r) => r.request_screenshot(),
@@ -477,14 +479,14 @@ impl DevToolsServer {
                 }),
             },
             InspectorCommand::StartContinuityRecording => {
-                *self.continuity.lock().unwrap() = Some(ContinuityRecording {
+                *lock_unpoisoned(&self.continuity) = Some(ContinuityRecording {
                     recorder: ContinuityRecorder::new(),
                     last_frame: None,
                     stop_requested: false,
                 });
             }
             InspectorCommand::StopContinuityRecording => {
-                match self.continuity.lock().unwrap().as_mut() {
+                match lock_unpoisoned(&self.continuity).as_mut() {
                     Some(recording) => recording.stop_requested = true,
                     None => self.send_message(&ProtocolMessage::ContinuityFailed {
                         reason: "no continuity recording is running".into(),
@@ -499,10 +501,7 @@ impl DevToolsServer {
             | InspectorCommand::ClearProperty { .. }
             | InspectorCommand::ClearAllProperties
             | InspectorCommand::RequestSnapshot => {
-                self.pending_inspector_commands
-                    .lock()
-                    .unwrap()
-                    .push_back(cmd);
+                lock_unpoisoned(&self.pending_inspector_commands).push_back(cmd);
             }
             InspectorCommand::QueryDebugOverlay => {}
         }
@@ -516,9 +515,7 @@ impl DevToolsServer {
     /// which drain the inbound channel and preserve inspector commands here
     /// rather than dropping them.
     pub fn drain_inspector_commands(&self) -> Vec<InspectorCommand> {
-        self.pending_inspector_commands
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.pending_inspector_commands)
             .drain(..)
             .collect()
     }
@@ -563,7 +560,7 @@ impl DevToolsServer {
 
     /// Returns `true` if the server is currently running.
     pub fn is_running(&self) -> bool {
-        *self.running.lock().unwrap()
+        *lock_unpoisoned(&self.running)
     }
 
     /// Serializes the current widget tree and broadcasts it to all connected clients.
@@ -704,7 +701,25 @@ impl DevToolsServer {
     ///
     /// [`TracingForwarder::new()`]: crate::TracingForwarder::new
     pub fn tracing_sync_sender(&self, capacity: usize) -> Option<mpsc::SyncSender<String>> {
-        let outbound = self.outbound_tx.clone()?;
+        match self.try_tracing_sync_sender(capacity) {
+            Ok(tx) => Some(tx),
+            Err(e) => {
+                warn!("Failed to spawn trace bridge thread: {e}");
+                None
+            }
+        }
+    }
+
+    fn try_tracing_sync_sender(
+        &self,
+        capacity: usize,
+    ) -> std::io::Result<mpsc::SyncSender<String>> {
+        let Some(outbound) = self.outbound_tx.clone() else {
+            return Err(std::io::Error::new(
+                ErrorKind::NotConnected,
+                "devtools server is not running",
+            ));
+        };
         let (sync_tx, sync_rx) = mpsc::sync_channel::<String>(capacity);
 
         thread::Builder::new()
@@ -715,10 +730,9 @@ impl DevToolsServer {
                         break;
                     }
                 }
-            })
-            .expect("failed to spawn trace bridge thread");
+            })?;
 
-        Some(sync_tx)
+        Ok(sync_tx)
     }
 
     /// Enables tracing data forwarding to connected clients.
@@ -744,7 +758,7 @@ impl DevToolsServer {
 
     /// Stops the server and joins the background thread.
     pub fn stop(&mut self) {
-        *self.running.lock().unwrap() = false;
+        *lock_unpoisoned(&self.running) = false;
         // Drop the outbound sender to unblock the background thread
         self.outbound_tx.take();
         self.inbound_rx.take();
@@ -759,6 +773,10 @@ impl Drop for DevToolsServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Returns `true` for internal highlight overlays that should not appear in
@@ -795,7 +813,7 @@ fn server_loop(
     let mut last_snapshot: Option<String> = None;
 
     loop {
-        if !*running.lock().unwrap() {
+        if !*lock_unpoisoned(&running) {
             break;
         }
 
@@ -806,7 +824,7 @@ fn server_loop(
         accept_new_clients(&listener, &mut clients, &last_snapshot);
         connected.store(clients.len(), Ordering::Relaxed);
         if clients.len() > before
-            && let Some(hook) = wake_hook.lock().unwrap().as_ref()
+            && let Some(hook) = lock_unpoisoned(&wake_hook).as_ref()
         {
             hook();
         }
@@ -833,7 +851,7 @@ fn server_loop(
         let had_clients = connected.swap(clients.len(), Ordering::Relaxed) > 0;
         if clients.is_empty() {
             last_snapshot = None;
-            if had_clients && let Some(hook) = wake_hook.lock().unwrap().as_ref() {
+            if had_clients && let Some(hook) = lock_unpoisoned(&wake_hook).as_ref() {
                 hook();
             }
         }
@@ -988,7 +1006,7 @@ fn read_client_messages(
     }
 
     // Wake the app's event loop so an idle app drains the queue promptly.
-    if received_command && let Some(hook) = wake_hook.lock().unwrap().as_ref() {
+    if received_command && let Some(hook) = lock_unpoisoned(wake_hook).as_ref() {
         hook();
     }
 }

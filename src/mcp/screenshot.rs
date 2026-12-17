@@ -83,10 +83,10 @@ pub async fn capture_window_region(region: WindowRegion) -> Result<Vec<u8>, Scre
         let scale = region.scale_factor;
         let rect = format!(
             "{},{},{},{}",
-            (f64::from(region.x) / scale).round() as i32,
-            (f64::from(region.y) / scale).round() as i32,
-            (f64::from(region.width) / scale).round() as i32,
-            (f64::from(region.height) / scale).round() as i32,
+            round_to_i32(f64::from(region.x) / scale),
+            round_to_i32(f64::from(region.y) / scale),
+            round_to_i32(f64::from(region.width) / scale),
+            round_to_i32(f64::from(region.height) / scale),
         );
         let path = unique_temp_path(".png");
         run_capture_tool(
@@ -104,6 +104,15 @@ pub async fn capture_window_region(region: WindowRegion) -> Result<Vec<u8>, Scre
         let full = capture_screen().await?;
         crop_png(&full, region.x, region.y, region.width, region.height)
     }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::cast_possible_truncation)]
+fn round_to_i32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 fn read_and_remove(path: &Path) -> Result<Vec<u8>, ScreenshotError> {
@@ -177,10 +186,14 @@ pub fn crop_png(
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| ScreenshotError::CommandFailed(format!("failed to decode PNG: {e}")))?;
 
-    let x0 = x.clamp(0, img.width() as i32) as u32;
-    let y0 = y.clamp(0, img.height() as i32) as u32;
-    let x1 = (i64::from(x) + i64::from(width)).clamp(0, i64::from(img.width())) as u32;
-    let y1 = (i64::from(y) + i64::from(height)).clamp(0, i64::from(img.height())) as u32;
+    let img_w = i64::from(img.width());
+    let img_h = i64::from(img.height());
+    let x0 = u32::try_from(i64::from(x).clamp(0, img_w)).unwrap_or(0);
+    let y0 = u32::try_from(i64::from(y).clamp(0, img_h)).unwrap_or(0);
+    let x1 =
+        u32::try_from((i64::from(x) + i64::from(width)).clamp(0, img_w)).unwrap_or(img.width());
+    let y1 =
+        u32::try_from((i64::from(y) + i64::from(height)).clamp(0, img_h)).unwrap_or(img.height());
     if x1 <= x0 || y1 <= y0 {
         return Err(ScreenshotError::CommandFailed(format!(
             "window region {width}x{height} at ({x}, {y}) lies outside the {}x{} capture",
@@ -340,8 +353,11 @@ mod tests {
 
     /// A 4x3 PNG whose pixel (x, y) is (x*50, y*80, 0).
     fn gradient_png() -> Vec<u8> {
-        let img =
-            image::RgbImage::from_fn(4, 3, |x, y| image::Rgb([x as u8 * 50, y as u8 * 80, 0]));
+        let img = image::RgbImage::from_fn(4, 3, |x, y| {
+            let r = u8::try_from(x).unwrap_or(0) * 50;
+            let g = u8::try_from(y).unwrap_or(0) * 80;
+            image::Rgb([r, g, 0])
+        });
         let mut buf = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(img)
             .write_to(&mut buf, image::ImageFormat::Png)
