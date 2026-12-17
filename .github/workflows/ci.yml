@@ -79,7 +79,7 @@ jobs:
       #
       # --all-targets so the lints cover the tests too. Without it a
       # `cargo test` build can be full of warnings nobody sees.
-      - run: cargo clippy --all-features --all-targets -- -D warnings
+      - run: cargo lint
       - run: cargo test --all-features
       - run: cargo doc --no-deps --all-features
         env:
