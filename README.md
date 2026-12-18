@@ -76,6 +76,45 @@ Then connect from Lumina Builder, `lumina-mcp`, or any WebSocket client at `ws:/
 
 Nothing X11-specific is required on Linux.
 
+### Connecting an AI coding agent
+
+1. Add an opt-in `devtools` feature to your `lumina-ui` app's `Cargo.toml` (so debug/agent runs start `DevToolsServer` on port `9229` while release binaries stay lean):
+
+```toml
+[features]
+devtools = ["lumina-ui/devtools"]
+```
+
+2. Install `lumina-mcp` and register it with your MCP client:
+
+```bash
+cargo install lumina-devtools --features mcp
+
+# Claude Code
+claude mcp add lumina -- lumina-mcp
+```
+
+Or commit a project-local `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "lumina": {
+      "command": "lumina-mcp"
+    }
+  }
+}
+```
+
+3. Add a short note in your project's `CLAUDE.md` or `AGENTS.md` so the agent knows to use it:
+
+```markdown
+Use the `lumina` MCP server to test UI changes live: call `launch` with
+`features: ["devtools"]` (or `connect` to a running `cargo run --features devtools`
+app), inspect with `list_elements`, drive flows with `click`/`type_text`/`press_key`,
+and verify with `screenshot`, `check_continuity`, and `get_frame_stats`.
+```
+
 ## Architecture
 
 ```
@@ -128,7 +167,7 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 
 ## Installing & Building
 
-Install the MCP server binary from crates.io (once published):
+Install the MCP server binary from crates.io:
 
 ```bash
 cargo install lumina-devtools --features mcp
@@ -142,8 +181,6 @@ cargo build --release --features mcp --bin lumina-mcp
 cargo test --all-features
 cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
-
-While local path dependencies are active in development, building from source requires sibling checkouts of `lumina`, `fontdf`, and `android-text-input` beside `lumina-devtools`.
 
 ## Contributing
 
