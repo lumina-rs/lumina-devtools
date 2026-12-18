@@ -14,4 +14,6 @@ lint = "clippy --all-features --all-targets -- -D warnings"
 # Cargo respects this from 1.100. An older one resolves as it always did, and
 # the releases just before 1.100 say so in a warning on every command.
 [registry]
-global-min-publish-age = "7 days"
+# Temporarily paused until 2026-12-25 so freshly published 0.1.0 lumina-rs
+# crates resolve on Cargo 1.100+ (which has no per-crate publish-age exclude).
+# global-min-publish-age = "7 days"
