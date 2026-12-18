@@ -10,13 +10,6 @@
 # MCP server is the reason this crate exists, so that was exactly the wrong
 # gap to have.
 #
-# Repo layout follows the siblings: this crate reaches the engine via
-# `path = "../lumina"`, and lumina reaches fontdf and android-text-input the
-# same way, so all three check out beside this one. Cargo loads path-dependency
-# manifests during resolution even for optional, feature-disabled, or
-# target-gated dependencies, so both siblings must be present even though
-# nothing here enables them.
-
 name: CI
 
 on:
@@ -33,28 +26,8 @@ jobs:
   check:
     name: Build & Test
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: lumina-devtools
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: lumina-devtools
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/lumina
-          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
-          path: lumina
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/fontdf
-          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
-          path: fontdf
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/android-text-input
-          ssh-key: ${{ secrets.ANDROID_TEXT_INPUT_DEPLOY_KEY }}
-          path: android-text-input
       # gtk3/libxdo: --all-features reaches lumina's tray-icon and muda.
       # wayland/xkbcommon: winit, which the websocket feature replays input
       # through so it takes the app's real input path.
@@ -70,7 +43,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: lumina-devtools
       # Formatting first: it builds nothing, so a misformatted push fails in
       # seconds.
       - run: cargo fmt --check
@@ -92,9 +64,6 @@ jobs:
   features:
     name: Feature sets
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: lumina-devtools
     strategy:
       fail-fast: false
       matrix:
@@ -105,23 +74,6 @@ jobs:
           - "websocket,mcp,debug-overlay"
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: lumina-devtools
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/lumina
-          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
-          path: lumina
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/fontdf
-          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
-          path: fontdf
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/android-text-input
-          ssh-key: ${{ secrets.ANDROID_TEXT_INPUT_DEPLOY_KEY }}
-          path: android-text-input
       - run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxdo-dev libwayland-dev libxkbcommon-dev
@@ -129,7 +81,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: lumina-devtools
       # Warnings are errors: in a lean feature set, a dead-code warning is the
       # early signal that something drifted behind the wrong gate.
       - run: cargo check --no-default-features --features "${{ matrix.features }}"
@@ -147,35 +98,14 @@ jobs:
   wasm:
     name: wasm-bridge
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: lumina-devtools
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: lumina-devtools
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/lumina
-          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
-          path: lumina
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/fontdf
-          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
-          path: fontdf
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/android-text-input
-          ssh-key: ${{ secrets.ANDROID_TEXT_INPUT_DEPLOY_KEY }}
-          path: android-text-input
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: lumina-devtools
       - run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm-bridge
         env:
           RUSTFLAGS: "-D warnings"
@@ -184,28 +114,8 @@ jobs:
   # and ashpd, and until now nothing audited any of it.
   security:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: lumina-devtools
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: lumina-devtools
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/lumina
-          ssh-key: ${{ secrets.LUMINA_DEPLOY_KEY }}
-          path: lumina
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/fontdf
-          ssh-key: ${{ secrets.FONTDF_DEPLOY_KEY }}
-          path: fontdf
-      - uses: actions/checkout@v5
-        with:
-          repository: lumina-rs/android-text-input
-          ssh-key: ${{ secrets.ANDROID_TEXT_INPUT_DEPLOY_KEY }}
-          path: android-text-input
       - uses: dtolnay/rust-toolchain@stable
       # Prebuilt binaries. `cargo install` builds both from source whenever the
       # rust-cache misses, and they then ride along in every cache entry.
