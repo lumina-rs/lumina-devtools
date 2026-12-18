@@ -21,7 +21,7 @@ For custom `lumina` apps integrating `lumina-devtools` directly:
 
 ```toml
 [dependencies]
-lumina-devtools = { path = "../lumina-devtools" }
+lumina-devtools = "0.1"
 ```
 
 ```rust
@@ -35,7 +35,8 @@ devtools
 devtools.set_wake_hook(|| { /* wake idle event loop, e.g. window.request_redraw() */ });
 
 // Top of each frame, before layout — replay tool-injected input and drain
-// remote inspector commands (Highlight, Select, ClearSelection, SetProperty):
+// remote inspector commands (Highlight, Select, ClearSelection, RequestNodeStyle,
+// SetProperty, ClearProperty, ClearAllProperties):
 for input in devtools.drain_input(Some(&mut renderer)) {
     match input {
         InjectedInput::Window(event) => { /* your winit window_event handler */ }
@@ -82,18 +83,17 @@ Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
     │
     ▼
 lumina-devtools (this crate)
-├── protocol          ── transport-agnostic JSON message types
+├── protocol          ── transport-agnostic JSON message types (public)
 ├── websocket         ── background-thread WebSocket server (default port 9229)
-├── input_replay      ── expands SyntheticInput into winit/Lumina events
 ├── tracing_forwarder ── tracing_subscriber Layer forwarding spans & events
-├── mcp               ── lumina-mcp binary for AI-driven inspection & testing
-└── wasm_bridge       ── wasm-bindgen exports for browser extensions (wasm32)
+├── wasm_bridge       ── wasm-bindgen exports for browser extensions (wasm32)
+└── internal: input_replay (winit/Lumina event expansion) & mcp (`lumina-mcp` binary)
     │
     ▼
-lumina core (Inspector, ViewTree, InspectorData, ContinuityRecorder, FrameCapture)
+lumina-engine core (Inspector, ViewTree, InspectorData, ContinuityRecorder, FrameCapture)
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full architecture documentation.
+See [docs/architecture.md](https://github.com/lumina-rs/lumina-devtools/blob/main/docs/architecture.md) for the full architecture documentation.
 
 ## Protocol
 
@@ -103,6 +103,7 @@ All messages are JSON objects tagged by `"type"`.
 
 - **Snapshot** — full widget tree after every rendered frame while a tool is connected (excluding internal highlight overlays)
 - **SelectionChanged** — element selection changed in the running app (`id: u64 | null`)
+- **NodeStyle** / **NodeStyleNotFound** — computed style + active live-override snapshot (`LiveStyleSnapshot`) for a requested node, or not-found response
 - **FrameCapture** — per-frame compositor pass/GPU timing and optional CPU/damage/upload/text-cache `WireFrameProfile`
 - **SpanOpen** / **SpanClose** / **TracingEvent** — forwarded `tracing` spans and log events
 - **WindowInfo** — content-area size and scale (position too, where the platform exposes one)
@@ -112,9 +113,9 @@ All messages are JSON objects tagged by `"type"`.
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty` *(wire command reserved for live editing)*, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `RequestNodeStyle`, `SetProperty` (typed `LiveProperty`), `ClearProperty` (`LivePropertyField`), `ClearAllProperties`, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 
-See [docs/protocol.md](docs/protocol.md) for wire formats and examples.
+See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/docs/protocol.md) for wire formats and examples.
 
 ## Features
 
@@ -125,7 +126,15 @@ See [docs/protocol.md](docs/protocol.md) for wire formats and examples.
 | `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) |
 | `mcp` | no | `lumina-mcp` binary: MCP server for AI agents |
 
-## Building
+## Installing & Building
+
+Install the MCP server binary from crates.io (once published):
+
+```bash
+cargo install lumina-devtools --features mcp
+```
+
+Or build from a source checkout:
 
 ```bash
 cargo build                                  # default library (websocket)
@@ -134,7 +143,7 @@ cargo test --all-features
 cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
 
-Requires a sibling checkout of `lumina` at `../lumina`.
+While local path dependencies are active in development, building from source requires sibling checkouts of `lumina`, `fontdf`, and `android-text-input` beside `lumina-devtools`.
 
 ## Contributing
 
