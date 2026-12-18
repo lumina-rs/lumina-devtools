@@ -106,19 +106,103 @@ impl Visit for FieldVisitor {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FilterConfig {
+    min_level: tracing::Level,
+    target_prefix: Option<String>,
+}
+
+/// Shared runtime filter configuration for a [`TracingForwarder`].
+///
+/// Cloning a `TracingFilter` yields another handle to the same underlying
+/// state so `DevToolsServer` can update the minimum level and target prefix
+/// when an `EnableTracing` command arrives after the forwarder has been
+/// installed in a global subscriber.
+#[derive(Debug, Clone)]
+pub struct TracingFilter {
+    inner: Arc<Mutex<FilterConfig>>,
+}
+
+impl Default for TracingFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TracingFilter {
+    /// Creates a new filter with the default minimum level (`DEBUG`) and no
+    /// target prefix restriction.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FilterConfig {
+                min_level: tracing::Level::DEBUG,
+                target_prefix: None,
+            })),
+        }
+    }
+
+    /// Sets the target prefix filter (e.g., `"lumina::compositor"`).
+    ///
+    /// Pass `None` (or an empty string) to forward all targets.
+    pub fn set_target_filter(&self, target: Option<String>) {
+        lock_unpoisoned(&self.inner).target_prefix = target.filter(|t| !t.is_empty());
+    }
+
+    /// Returns the currently configured target prefix filter, if any.
+    pub fn target_filter(&self) -> Option<String> {
+        lock_unpoisoned(&self.inner).target_prefix.clone()
+    }
+
+    /// Sets the minimum tracing level to forward.
+    pub fn set_min_level(&self, level: tracing::Level) {
+        lock_unpoisoned(&self.inner).min_level = level;
+    }
+
+    /// Returns the currently configured minimum tracing level.
+    pub fn min_level(&self) -> tracing::Level {
+        lock_unpoisoned(&self.inner).min_level
+    }
+
+    /// Atomically updates both the minimum level (when `Some`) and target
+    /// prefix filter.
+    pub fn configure(&self, min_level: Option<tracing::Level>, target: Option<String>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if let Some(level) = min_level {
+            guard.min_level = level;
+        }
+        guard.target_prefix = target.filter(|t| !t.is_empty());
+    }
+
+    fn matches(&self, target: &str, level: &tracing::Level) -> bool {
+        let guard = lock_unpoisoned(&self.inner);
+        if *level > guard.min_level {
+            return false;
+        }
+        if let Some(ref prefix) = guard.target_prefix
+            && !target.starts_with(prefix.as_str())
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// A `tracing::Layer` that captures structured spans and events from lumina
 /// and forwards them as serialized protocol messages through a channel.
 pub struct TracingForwarder {
     tx: SyncSender<String>,
     session_start: Instant,
     enabled: Arc<AtomicBool>,
-    target_filter: Arc<Mutex<Option<String>>>,
-    min_level: Arc<Mutex<tracing::Level>>,
+    filter: TracingFilter,
     next_wire_id: AtomicU64,
 }
 
 impl TracingForwarder {
-    /// Creates a new `TracingForwarder`.
+    /// Creates a new `TracingForwarder` with a private default [`TracingFilter`].
+    ///
+    /// To allow `DevToolsServer` to update the level and target filter dynamically
+    /// on `EnableTracing`, prefer [`TracingForwarder::with_filter`] or
+    /// `DevToolsServer::tracing_forwarder`.
     ///
     /// # Arguments
     ///
@@ -126,14 +210,27 @@ impl TracingForwarder {
     ///   `std::sync::mpsc::sync_channel(4096)` for a ring-buffer-like channel.
     /// * `enabled` - Shared flag toggled by `EnableTracing`/`DisableTracing` commands.
     pub fn new(tx: SyncSender<String>, enabled: Arc<AtomicBool>) -> Self {
+        Self::with_filter(tx, enabled, TracingFilter::new())
+    }
+
+    /// Creates a new `TracingForwarder` backed by a shared [`TracingFilter`].
+    pub fn with_filter(
+        tx: SyncSender<String>,
+        enabled: Arc<AtomicBool>,
+        filter: TracingFilter,
+    ) -> Self {
         Self {
             tx,
             session_start: Instant::now(),
             enabled,
-            target_filter: Arc::new(Mutex::new(None)),
-            min_level: Arc::new(Mutex::new(tracing::Level::DEBUG)),
+            filter,
             next_wire_id: AtomicU64::new(1),
         }
+    }
+
+    /// Returns a cloned handle to this forwarder's shared [`TracingFilter`].
+    pub fn filter(&self) -> TracingFilter {
+        self.filter.clone()
     }
 
     /// Sets the target prefix filter (e.g., `"lumina::compositor"`).
@@ -141,28 +238,19 @@ impl TracingForwarder {
     /// Only spans/events whose target starts with this prefix will be forwarded.
     /// Pass `None` to forward all targets.
     pub fn set_target_filter(&self, target: Option<String>) {
-        *lock_unpoisoned(&self.target_filter) = target;
+        self.filter.set_target_filter(target);
     }
 
     /// Sets the minimum tracing level to forward.
     pub fn set_min_level(&self, level: tracing::Level) {
-        *lock_unpoisoned(&self.min_level) = level;
+        self.filter.set_min_level(level);
     }
 
-    fn should_forward(&self, target: &str, level: &tracing::Level) -> bool {
+    pub(crate) fn should_forward(&self, target: &str, level: &tracing::Level) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
-        let min = *lock_unpoisoned(&self.min_level);
-        if *level > min {
-            return false;
-        }
-        if let Some(ref prefix) = *lock_unpoisoned(&self.target_filter)
-            && !target.starts_with(prefix.as_str())
-        {
-            return false;
-        }
-        true
+        self.filter.matches(target, level)
     }
 
     fn timestamp_us(&self) -> u64 {

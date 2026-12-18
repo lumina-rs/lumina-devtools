@@ -21,6 +21,7 @@ pub use lumina::tools::{
 
 /// Per-frame rendering performance data from the compositor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireFrameCapture {
     /// Monotonic frame index reported by the compositor.
     pub frame_number: u64,
@@ -46,6 +47,7 @@ pub struct WireFrameCapture {
 
 /// Per-frame CPU, damage, upload, and text-cache profiling metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireFrameProfile {
     /// Total CPU wall-clock time for the frame in microseconds (excluding vsync wait).
     pub wall_time_us: f64,
@@ -65,6 +67,7 @@ pub struct WireFrameProfile {
 
 /// One named CPU phase span within a frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireCpuSpan {
     /// Phase label (e.g., `"app:layout"`, `"compositor:prepare"`).
     pub label: String,
@@ -74,6 +77,7 @@ pub struct WireCpuSpan {
 
 /// Buffer delta-upload statistics for a single frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireDeltaUploadStats {
     /// Total instances in the frame buffer.
     pub total_instances: u32,
@@ -87,6 +91,7 @@ pub struct WireDeltaUploadStats {
 
 /// Text instance cache hit/miss counters for a single frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireTextCacheStats {
     /// Cache hits for unchanged text regions.
     pub hits: u64,
@@ -95,11 +100,12 @@ pub struct WireTextCacheStats {
     /// Misses caused by stale/invalidated entries.
     pub stale_misses: u64,
     /// Total entries currently resident in the text cache.
-    pub entries: usize,
+    pub entries: u64,
 }
 
 /// A single render phase within a frame capture.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireCapturePhase {
     /// Name of the render phase.
     pub name: String,
@@ -118,6 +124,7 @@ pub struct WireCapturePhase {
 
 /// GPU timing summary for an entire frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireGpuFrameTiming {
     /// Per-pass GPU timing results.
     pub passes: Vec<WireGpuPassTiming>,
@@ -127,6 +134,7 @@ pub struct WireGpuFrameTiming {
 
 /// GPU timing for a single render pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WireGpuPassTiming {
     /// Pass label (e.g., "sdf_render", "blur", "composite").
     pub label: String,
@@ -146,6 +154,7 @@ pub struct WireGpuPassTiming {
 /// because winit key events cannot be constructed outside winit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "input")]
+#[non_exhaustive]
 pub enum SyntheticInput {
     /// Move the pointer to a position.
     PointerMove {
@@ -214,9 +223,121 @@ pub enum SyntheticInput {
     },
 }
 
+/// GPU compositor debug overlay mode transmitted on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireDebugOverlayMode {
+    /// No debug overlay active.
+    #[default]
+    None,
+    /// Z-index heatmap visualization.
+    ZIndex,
+    /// Render layer visualization.
+    RenderLayer,
+    /// Material ID visualization.
+    MaterialId,
+    /// Wireframe outline visualization.
+    Wireframe,
+}
+
+impl WireDebugOverlayMode {
+    /// Returns the canonical wire string name for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ZIndex => "z_index",
+            Self::RenderLayer => "render_layer",
+            Self::MaterialId => "material_id",
+            Self::Wireframe => "wireframe",
+        }
+    }
+}
+
+impl std::fmt::Display for WireDebugOverlayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unrecognized [`WireDebugOverlayMode`] name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseDebugOverlayModeError {
+    invalid: String,
+}
+
+impl std::fmt::Display for ParseDebugOverlayModeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid debug overlay mode {:?}; expected one of: none, z_index, render_layer, material_id, wireframe",
+            self.invalid
+        )
+    }
+}
+
+impl std::error::Error for ParseDebugOverlayModeError {}
+
+impl std::str::FromStr for WireDebugOverlayMode {
+    type Err = ParseDebugOverlayModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "z_index" => Ok(Self::ZIndex),
+            "render_layer" => Ok(Self::RenderLayer),
+            "material_id" => Ok(Self::MaterialId),
+            "wireframe" => Ok(Self::Wireframe),
+            other => Err(ParseDebugOverlayModeError {
+                invalid: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "debug-overlay")]
+impl From<WireDebugOverlayMode> for lumina::DebugOverlayMode {
+    fn from(mode: WireDebugOverlayMode) -> Self {
+        match mode {
+            WireDebugOverlayMode::None => Self::None,
+            WireDebugOverlayMode::ZIndex => Self::ZIndexHeatmap,
+            WireDebugOverlayMode::RenderLayer => Self::RenderLayerView,
+            WireDebugOverlayMode::MaterialId => Self::MaterialIdView,
+            WireDebugOverlayMode::Wireframe => Self::Wireframe,
+        }
+    }
+}
+
+/// Error returned by [`TryFrom<lumina::tools::InspectorCommand>`] when a newer
+/// `lumina` core command variant is not recognized by this version of
+/// `lumina-devtools`.
+#[derive(Debug, Clone)]
+pub struct UnsupportedCommandError {
+    command: LuminaCommand,
+}
+
+impl UnsupportedCommandError {
+    /// Returns the unrecognized core command.
+    pub fn into_inner(self) -> LuminaCommand {
+        self.command
+    }
+}
+
+impl std::fmt::Display for UnsupportedCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unsupported lumina inspector command: {:?}",
+            self.command
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedCommandError {}
+
 /// Generates [`InspectorCommand`] together with bidirectional conversions to
 /// `lumina::tools::InspectorCommand` from a single table so core variants
-/// cannot drift between the enum, `into_lumina_command`, and `From`.
+/// cannot drift between the enum, `into_lumina_command`, and `TryFrom`.
 macro_rules! define_inspector_commands {
     (
         core: {
@@ -287,15 +408,17 @@ macro_rules! define_inspector_commands {
             }
         }
 
-        impl From<LuminaCommand> for InspectorCommand {
-            fn from(c: LuminaCommand) -> Self {
+        impl TryFrom<LuminaCommand> for InspectorCommand {
+            type Error = UnsupportedCommandError;
+
+            fn try_from(c: LuminaCommand) -> Result<Self, Self::Error> {
                 match c {
                     $(
                         LuminaCommand::$core_var $({ $($core_field),* })? => {
-                            Self::$core_var $({ $($core_field),* })?
+                            Ok(Self::$core_var $({ $($core_field),* })?)
                         }
                     )*
-                    _ => Self::RequestSnapshot,
+                    other => Err(UnsupportedCommandError { command: other }),
                 }
             }
         }
@@ -360,11 +483,9 @@ define_inspector_commands! {
         DisableFrameCapture,
         /// Set the GPU debug overlay mode.
         SetDebugOverlay {
-            /// Debug overlay mode name (`"none"`, `"z_index"`, `"render_layer"`, `"material_id"`, `"wireframe"`).
-            mode: String,
+            /// Target GPU debug overlay mode.
+            mode: WireDebugOverlayMode,
         },
-        /// Query the current debug overlay mode.
-        QueryDebugOverlay,
         /// Start forwarding tracing spans and events.
         EnableTracing {
             /// Minimum tracing level name (e.g. `"debug"`, `"info"`).
@@ -566,7 +687,7 @@ impl From<&lumina::FrameProfile> for WireFrameProfile {
                 hits: tc.hits,
                 misses: tc.misses,
                 stale_misses: tc.stale_misses,
-                entries: tc.entries,
+                entries: u64::try_from(tc.entries).unwrap_or(u64::MAX),
             }),
         }
     }
@@ -608,18 +729,6 @@ impl From<lumina::CapturePhase> for WireCapturePhase {
             gpu_us: cp.gpu_us,
         }
     }
-}
-
-// =============================================================================
-// Debug overlay helpers
-// =============================================================================
-
-/// Returns `true` if the given string is a valid debug overlay mode.
-pub fn is_valid_debug_overlay(mode: &str) -> bool {
-    matches!(
-        mode,
-        "none" | "z_index" | "render_layer" | "material_id" | "wireframe"
-    )
 }
 
 #[cfg(test)]
@@ -705,7 +814,8 @@ mod tests {
                 .clone()
                 .into_lumina_command()
                 .expect("core command must map to LuminaCommand");
-            let back: InspectorCommand = lumina.into();
+            let back = InspectorCommand::try_from(lumina)
+                .expect("core command must round-trip from LuminaCommand");
             let json_original = serde_json::to_string(&cmd).unwrap();
             let json_back = serde_json::to_string(&back).unwrap();
             assert_eq!(json_original, json_back);
@@ -735,9 +845,8 @@ mod tests {
             InspectorCommand::EnableFrameCapture,
             InspectorCommand::DisableFrameCapture,
             InspectorCommand::SetDebugOverlay {
-                mode: "wireframe".into(),
+                mode: WireDebugOverlayMode::Wireframe,
             },
-            InspectorCommand::QueryDebugOverlay,
             InspectorCommand::EnableTracing {
                 level: "debug".into(),
                 target: None,
@@ -930,7 +1039,7 @@ mod tests {
             width: 1024.0,
             height: 768.0,
         };
-        let wire: InspectorCommand = lumina_cmd.into();
+        let wire = InspectorCommand::try_from(lumina_cmd).expect("Resize converts");
         match wire {
             InspectorCommand::Resize { width, height } => {
                 assert_eq!(width, 1024.0);
@@ -979,23 +1088,26 @@ mod tests {
 
     #[test]
     fn continuity_report_round_trips_json() {
-        use lumina::tools::{Change, ContinuityReport, Discontinuity};
-
-        let report = ContinuityReport {
-            beside_motion: vec![Discontinuity {
-                name: "workshop-canvas".into(),
-                key: "workshop-canvas".into(),
-                frame: 1,
-                changes: vec![Change::Resized],
-                before: Some([0.0, 0.0, 848.0, 720.0]),
-                after: Some([0.0, 0.0, 1200.0, 720.0]),
-            }],
-            instant: Vec::new(),
-            frames: 6,
-            truncated: false,
-        };
-        let msg = ProtocolMessage::ContinuityReport {
-            report: report.clone(),
+        let input = serde_json::json!({
+            "type": "ContinuityReport",
+            "report": {
+                "beside_motion": [{
+                    "name": "workshop-canvas",
+                    "key": "workshop-canvas",
+                    "frame": 1,
+                    "changes": ["Resized"],
+                    "before": [0.0, 0.0, 848.0, 720.0],
+                    "after": [0.0, 0.0, 1200.0, 720.0]
+                }],
+                "instant": [],
+                "frames": 6,
+                "truncated": false
+            }
+        });
+        let msg: ProtocolMessage = serde_json::from_value(input).unwrap();
+        let report = match &msg {
+            ProtocolMessage::ContinuityReport { report } => report.clone(),
+            other => panic!("expected ContinuityReport, got {other:?}"),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"ContinuityReport\""));
@@ -1115,12 +1227,21 @@ mod tests {
     #[test]
     fn debug_overlay_command_wire_format() {
         let cmd = InspectorCommand::SetDebugOverlay {
-            mode: "wireframe".into(),
+            mode: WireDebugOverlayMode::Wireframe,
         };
         let msg = ProtocolMessage::Command(cmd);
         let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"method\":\"SetDebugOverlay\""));
-        assert!(json.contains("\"wireframe\""));
+        assert_eq!(
+            json,
+            r#"{"type":"Command","method":"SetDebugOverlay","mode":"wireframe"}"#
+        );
+        let back: ProtocolMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ProtocolMessage::Command(InspectorCommand::SetDebugOverlay {
+                mode: WireDebugOverlayMode::Wireframe
+            })
+        ));
     }
 
     #[test]
@@ -1170,13 +1291,25 @@ mod tests {
     }
 
     #[test]
-    fn valid_debug_overlay_modes() {
-        assert!(is_valid_debug_overlay("none"));
-        assert!(is_valid_debug_overlay("z_index"));
-        assert!(is_valid_debug_overlay("render_layer"));
-        assert!(is_valid_debug_overlay("material_id"));
-        assert!(is_valid_debug_overlay("wireframe"));
-        assert!(!is_valid_debug_overlay("invalid"));
+    fn debug_overlay_mode_parse_display_and_json_round_trip() {
+        let cases = [
+            ("none", WireDebugOverlayMode::None),
+            ("z_index", WireDebugOverlayMode::ZIndex),
+            ("render_layer", WireDebugOverlayMode::RenderLayer),
+            ("material_id", WireDebugOverlayMode::MaterialId),
+            ("wireframe", WireDebugOverlayMode::Wireframe),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(wire.parse::<WireDebugOverlayMode>().unwrap(), expected);
+            assert_eq!(expected.as_str(), wire);
+            assert_eq!(expected.to_string(), wire);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let parsed: WireDebugOverlayMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        assert!("invalid".parse::<WireDebugOverlayMode>().is_err());
+        assert!(serde_json::from_str::<WireDebugOverlayMode>("\"invalid\"").is_err());
     }
 
     #[test]

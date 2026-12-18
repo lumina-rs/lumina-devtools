@@ -24,6 +24,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors from the devtools WebSocket client.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClientError {
     /// Failed to connect to the devtools WebSocket.
     ConnectionFailed(String),
@@ -66,6 +67,7 @@ impl std::error::Error for ClientError {}
 
 /// Window content origin and size reported by the app.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct WindowInfo {
     /// Screen X of the content area's top-left corner, in physical pixels.
     pub content_x: i32,

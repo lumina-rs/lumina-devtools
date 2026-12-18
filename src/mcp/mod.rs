@@ -4,9 +4,10 @@
 //! the app over the devtools protocol, and capture screenshots of running
 //! Lumina applications.
 
-pub mod app_launcher;
-pub mod screenshot;
-pub mod server;
+mod app_launcher;
+mod screenshot;
+mod server;
+#[doc(hidden)]
 pub mod ws_client;
 
 pub use server::LuminaMcpServer;

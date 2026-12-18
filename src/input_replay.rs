@@ -20,6 +20,7 @@ use crate::protocol::SyntheticInput;
 
 /// One event ready for the app to dispatch.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum InjectedInput {
     /// Dispatch through the app's `window_event` handler.
     Window(WindowEvent),

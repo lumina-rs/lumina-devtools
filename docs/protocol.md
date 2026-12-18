@@ -199,7 +199,7 @@ Sent when the user selects or clears an element inside the running app (via the 
 { "type": "Command", "method": "DisableFrameCapture" }
 ```
 
-**SetDebugOverlay** / **QueryDebugOverlay** (Tool → App) — switches the GPU compositor debug overlay (`"none"`, `"z_index"`, `"render_layer"`, `"material_id"`, `"wireframe"`; requires the `debug-overlay` feature).
+**SetDebugOverlay** (Tool → App) — switches the GPU compositor debug overlay (`"none"`, `"z_index"`, `"render_layer"`, `"material_id"`, `"wireframe"`; requires the `debug-overlay` feature).
 
 ```json
 { "type": "Command", "method": "SetDebugOverlay", "mode": "wireframe" }

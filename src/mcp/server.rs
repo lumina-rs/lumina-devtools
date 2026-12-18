@@ -1573,12 +1573,15 @@ impl LuminaMcpServer {
         &self,
         Parameters(params): Parameters<SetDebugOverlayParams>,
     ) -> String {
-        if !crate::protocol::is_valid_debug_overlay(&params.mode) {
-            return format!(
-                "Invalid mode \"{}\". Valid: none, z_index, render_layer, material_id, wireframe",
-                params.mode
-            );
-        }
+        let mode: crate::protocol::WireDebugOverlayMode = match params.mode.parse() {
+            Ok(mode) => mode,
+            Err(_) => {
+                return format!(
+                    "Invalid mode \"{}\". Valid: none, z_index, render_layer, material_id, wireframe",
+                    params.mode
+                );
+            }
+        };
 
         let client = match self.connected_client().await {
             Ok(c) => c,
@@ -1586,12 +1589,10 @@ impl LuminaMcpServer {
         };
 
         match client
-            .send_command(crate::protocol::InspectorCommand::SetDebugOverlay {
-                mode: params.mode.clone(),
-            })
+            .send_command(crate::protocol::InspectorCommand::SetDebugOverlay { mode })
             .await
         {
-            Ok(()) => format!("Debug overlay set to \"{}\"", params.mode),
+            Ok(()) => format!("Debug overlay set to \"{mode}\""),
             Err(e) => format!("Failed: {e}"),
         }
     }

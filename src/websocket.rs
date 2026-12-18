@@ -54,6 +54,7 @@ use crate::input_replay::{self, InjectedInput};
 use crate::protocol::{
     InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
 };
+use crate::tracing_forwarder::{TracingFilter, TracingForwarder};
 use base64::Engine;
 use lumina::layout::ViewTree;
 use lumina::tools::ContinuityRecorder;
@@ -62,11 +63,18 @@ use lumina::tools::ContinuityRecorder;
 /// inbound command arrives (see [`DevToolsServer::set_wake_hook`]).
 type WakeHook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
-/// Errors returned by [`DevToolsServer::start`].
+/// Errors returned by [`DevToolsServer::start`] and
+/// [`DevToolsServer::start_with_tracing`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DevToolsError {
     /// Failed to bind to the specified port.
     BindFailed(std::io::Error),
+    /// Failed to spawn a background worker thread.
+    ThreadSpawnFailed(std::io::Error),
+    /// Failed to install the global tracing subscriber (for example, one is
+    /// already installed).
+    TracingInitFailed(String),
     /// The server is already running.
     AlreadyRunning,
 }
@@ -75,6 +83,12 @@ impl std::fmt::Display for DevToolsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BindFailed(e) => write!(f, "failed to bind devtools server: {}", e),
+            Self::ThreadSpawnFailed(e) => {
+                write!(f, "failed to spawn devtools background thread: {}", e)
+            }
+            Self::TracingInitFailed(msg) => {
+                write!(f, "failed to initialize tracing subscriber: {}", msg)
+            }
             Self::AlreadyRunning => write!(f, "devtools server is already running"),
         }
     }
@@ -83,8 +97,8 @@ impl std::fmt::Display for DevToolsError {
 impl std::error::Error for DevToolsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::BindFailed(e) => Some(e),
-            Self::AlreadyRunning => None,
+            Self::BindFailed(e) | Self::ThreadSpawnFailed(e) => Some(e),
+            Self::TracingInitFailed(_) | Self::AlreadyRunning => None,
         }
     }
 }
@@ -112,6 +126,8 @@ pub struct DevToolsServer {
     frame_capture_enabled: Arc<AtomicBool>,
     /// Whether tracing forwarding is enabled.
     tracing_enabled: Arc<AtomicBool>,
+    /// Shared level/target filter for any [`TracingForwarder`] attached to this server.
+    tracing_filter: TracingFilter,
     /// Called from the WS thread when a command arrives, so an idle app
     /// can wake its event loop and drain the command queue.
     wake_hook: WakeHook,
@@ -153,6 +169,7 @@ impl DevToolsServer {
             connected_clients: Arc::new(AtomicUsize::new(0)),
             frame_capture_enabled: Arc::new(AtomicBool::new(false)),
             tracing_enabled: Arc::new(AtomicBool::new(false)),
+            tracing_filter: TracingFilter::new(),
             wake_hook: Arc::new(Mutex::new(None)),
             pending_input: Mutex::new(VecDeque::new()),
             replayed_seqs: Mutex::new(Vec::new()),
@@ -208,7 +225,7 @@ impl DevToolsServer {
         let wake_hook = Arc::clone(&self.wake_hook);
         let port = self.port;
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("lumina-devtools-ws".into())
             .spawn(move || {
                 let _span = info_span!("devtools_ws_server", port = port).entered();
@@ -222,8 +239,15 @@ impl DevToolsServer {
                     wake_hook,
                 );
                 info!("DevTools server stopped");
-            })
-            .map_err(DevToolsError::BindFailed)?;
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                *lock_unpoisoned(&self.running) = false;
+                self.outbound_tx = None;
+                self.inbound_rx = None;
+                return Err(DevToolsError::ThreadSpawnFailed(e));
+            }
+        };
 
         self.server_handle = Some(handle);
         Ok(())
@@ -234,22 +258,30 @@ impl DevToolsServer {
     ///
     /// This is the recommended one-call setup. It:
     /// 1. Starts the WebSocket server
-    /// 2. Creates a `TracingForwarder` layer connected to the server
+    /// 2. Creates a `TracingForwarder` layer connected to the server's channel,
+    ///    enabled flag, and runtime [`TracingFilter`]
     /// 3. Installs a global `tracing` subscriber with the forwarder and
     ///    a `fmt` layer filtered by `RUST_LOG` (default: `info`)
     ///
-    /// Because this installs a global subscriber, do NOT call
-    /// `tracing_subscriber::fmt::init()` or `env_logger::init()` separately.
+    /// Returns [`DevToolsError::TracingInitFailed`] if a global subscriber is
+    /// already installed (and stops the server before returning).
     ///
     /// [`TracingForwarder`]: crate::TracingForwarder
     pub fn start_with_tracing(&mut self) -> Result<(), DevToolsError> {
         self.start()?;
 
-        let trace_tx = self
-            .try_tracing_sync_sender(4096)
-            .map_err(DevToolsError::BindFailed)?;
-        let enabled_flag = self.tracing_enabled_flag();
-        let forwarder = crate::TracingForwarder::new(trace_tx, enabled_flag);
+        let trace_tx = match self.try_tracing_sync_sender(4096) {
+            Ok(tx) => tx,
+            Err(e) => {
+                self.stop();
+                return Err(DevToolsError::ThreadSpawnFailed(e));
+            }
+        };
+        let forwarder = TracingForwarder::with_filter(
+            trace_tx,
+            self.tracing_enabled_flag(),
+            self.tracing_filter(),
+        );
 
         use tracing_subscriber::Layer;
         use tracing_subscriber::layer::SubscriberExt;
@@ -257,10 +289,14 @@ impl DevToolsServer {
         let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-        tracing_subscriber::registry()
+        if let Err(e) = tracing_subscriber::registry()
             .with(forwarder)
             .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
-            .init();
+            .try_init()
+        {
+            self.stop();
+            return Err(DevToolsError::TracingInitFailed(e.to_string()));
+        }
 
         info!("DevTools server started on ws://127.0.0.1:{}", self.port);
         Ok(())
@@ -428,20 +464,26 @@ impl DevToolsServer {
         match cmd {
             InspectorCommand::EnableFrameCapture => self.enable_frame_capture(),
             InspectorCommand::DisableFrameCapture => self.disable_frame_capture(),
-            InspectorCommand::EnableTracing { .. } => self.enable_tracing(),
+            InspectorCommand::EnableTracing { level, target } => {
+                let parsed_level = match level.parse::<tracing::Level>() {
+                    Ok(lvl) => Some(lvl),
+                    Err(_) => {
+                        warn!(
+                            "Unrecognized tracing level {:?}; keeping {}",
+                            level,
+                            self.tracing_filter.min_level()
+                        );
+                        None
+                    }
+                };
+                self.tracing_filter.configure(parsed_level, target);
+                self.enable_tracing();
+            }
             InspectorCommand::DisableTracing => self.disable_tracing(),
-            InspectorCommand::SetDebugOverlay { ref mode } => {
+            InspectorCommand::SetDebugOverlay { mode } => {
                 #[cfg(feature = "debug-overlay")]
                 if let Some(r) = renderer {
-                    use lumina::DebugOverlayMode;
-                    let overlay = match mode.as_str() {
-                        "z_index" => DebugOverlayMode::ZIndexHeatmap,
-                        "render_layer" => DebugOverlayMode::RenderLayerView,
-                        "material_id" => DebugOverlayMode::MaterialIdView,
-                        "wireframe" => DebugOverlayMode::Wireframe,
-                        _ => DebugOverlayMode::None,
-                    };
-                    r.compositor_mut().set_debug_overlay(overlay);
+                    r.compositor_mut().set_debug_overlay(mode.into());
                 }
                 #[cfg(not(feature = "debug-overlay"))]
                 {
@@ -503,7 +545,6 @@ impl DevToolsServer {
             | InspectorCommand::RequestSnapshot => {
                 lock_unpoisoned(&self.pending_inspector_commands).push_back(cmd);
             }
-            InspectorCommand::QueryDebugOverlay => {}
         }
     }
 
@@ -681,15 +722,8 @@ impl DevToolsServer {
         self.frame_capture_enabled.load(Ordering::Relaxed)
     }
 
-    /// Returns an outbound sender that a `TracingForwarder` layer can use
-    /// to push serialized tracing messages to WebSocket clients.
-    ///
-    /// Returns `None` if the server hasn't been started yet.
-    pub fn tracing_sender(&self) -> Option<Sender<String>> {
-        self.outbound_tx.clone()
-    }
-
-    /// Returns a bounded `SyncSender` suitable for [`TracingForwarder::new()`].
+    /// Returns a bounded `SyncSender` suitable for [`TracingForwarder::new()`]
+    /// or [`TracingForwarder::with_filter()`].
     ///
     /// Creates a bounded `sync_channel(capacity)` and spawns a lightweight
     /// bridge thread that drains it into the main outbound channel. This
@@ -700,6 +734,7 @@ impl DevToolsServer {
     /// Returns `None` if the server hasn't been started yet.
     ///
     /// [`TracingForwarder::new()`]: crate::TracingForwarder::new
+    /// [`TracingForwarder::with_filter()`]: crate::TracingForwarder::with_filter
     pub fn tracing_sync_sender(&self, capacity: usize) -> Option<mpsc::SyncSender<String>> {
         match self.try_tracing_sync_sender(capacity) {
             Ok(tx) => Some(tx),
@@ -708,6 +743,20 @@ impl DevToolsServer {
                 None
             }
         }
+    }
+
+    /// Creates a [`TracingForwarder`] wired to this server's bounded trace
+    /// channel, enabled flag, and shared [`TracingFilter`].
+    ///
+    /// Returns `None` if the server has not been started yet or the bridge
+    /// thread could not be spawned.
+    pub fn tracing_forwarder(&self, capacity: usize) -> Option<TracingForwarder> {
+        let tx = self.tracing_sync_sender(capacity)?;
+        Some(TracingForwarder::with_filter(
+            tx,
+            self.tracing_enabled_flag(),
+            self.tracing_filter(),
+        ))
     }
 
     fn try_tracing_sync_sender(
@@ -754,6 +803,13 @@ impl DevToolsServer {
     /// for passing to a `TracingForwarder` layer.
     pub fn tracing_enabled_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.tracing_enabled)
+    }
+
+    /// Returns a shared handle to the server's runtime [`TracingFilter`],
+    /// updated whenever an [`InspectorCommand::EnableTracing`] command is
+    /// handled.
+    pub fn tracing_filter(&self) -> TracingFilter {
+        self.tracing_filter.clone()
     }
 
     /// Stops the server and joins the background thread.
@@ -1430,5 +1486,50 @@ mod tests {
             messages[1],
             ProtocolMessage::NodeStyleNotFound { id: 999_999 }
         ));
+    }
+
+    #[test]
+    fn enable_tracing_command_updates_forwarder_filter() {
+        let (server, _rx) = capturing_server();
+        let forwarder = server
+            .tracing_forwarder(16)
+            .expect("started/capturing server provides a forwarder");
+
+        assert!(!forwarder.should_forward("lumina::layout", &tracing::Level::WARN));
+
+        server.handle_command(
+            InspectorCommand::EnableTracing {
+                level: "warn".into(),
+                target: Some("lumina::layout".into()),
+            },
+            &mut None,
+        );
+
+        assert!(server.tracing_enabled());
+        assert_eq!(server.tracing_filter().min_level(), tracing::Level::WARN);
+        assert_eq!(
+            server.tracing_filter().target_filter().as_deref(),
+            Some("lumina::layout")
+        );
+        assert!(forwarder.should_forward("lumina::layout::flex", &tracing::Level::WARN));
+        assert!(forwarder.should_forward("lumina::layout", &tracing::Level::ERROR));
+        assert!(!forwarder.should_forward("lumina::layout", &tracing::Level::INFO));
+        assert!(!forwarder.should_forward("lumina::compositor", &tracing::Level::WARN));
+
+        // Unrecognized level keeps the previous level, while clearing target removes the prefix filter.
+        server.handle_command(
+            InspectorCommand::EnableTracing {
+                level: "not-a-level".into(),
+                target: None,
+            },
+            &mut None,
+        );
+        assert_eq!(server.tracing_filter().min_level(), tracing::Level::WARN);
+        assert_eq!(server.tracing_filter().target_filter(), None);
+        assert!(forwarder.should_forward("lumina::compositor", &tracing::Level::WARN));
+
+        server.handle_command(InspectorCommand::DisableTracing, &mut None);
+        assert!(!server.tracing_enabled());
+        assert!(!forwarder.should_forward("lumina::compositor", &tracing::Level::ERROR));
     }
 }

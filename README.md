@@ -112,7 +112,7 @@ All messages are JSON objects tagged by `"type"`.
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty` *(wire command reserved for live editing)*, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `QueryDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `SetProperty` *(wire command reserved for live editing)*, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
 
 See [docs/protocol.md](docs/protocol.md) for wire formats and examples.
 

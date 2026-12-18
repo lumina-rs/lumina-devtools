@@ -176,6 +176,7 @@ async fn run_capture_tool(program: &str, args: &[&str], path: &Path) -> Result<(
 }
 
 /// Crops a PNG to a rectangle in its own pixel space, clamping to the image.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn crop_png(
     png: &[u8],
     x: i32,

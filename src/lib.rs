@@ -37,7 +37,7 @@ pub mod protocol;
 pub mod tracing_forwarder;
 
 #[cfg(feature = "websocket")]
-pub mod input_replay;
+mod input_replay;
 #[cfg(feature = "websocket")]
 pub mod websocket;
 
@@ -45,15 +45,17 @@ pub mod websocket;
 pub mod wasm_bridge;
 
 #[cfg(feature = "mcp")]
+#[doc(hidden)]
 pub mod mcp;
 
 // Re-export protocol types at crate root for convenience
 pub use protocol::{
     InspectorCommand, KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot,
-    ProtocolMessage, SyntheticInput, WidgetSnapshot, WireCpuSpan, WireDeltaUploadStats,
-    WireFrameCapture, WireFrameProfile, WireTextCacheStats,
+    ProtocolMessage, SyntheticInput, WidgetSnapshot, WireCapturePhase, WireCpuSpan,
+    WireDebugOverlayMode, WireDeltaUploadStats, WireFrameCapture, WireFrameProfile,
+    WireGpuFrameTiming, WireGpuPassTiming, WireTextCacheStats,
 };
-pub use tracing_forwarder::TracingForwarder;
+pub use tracing_forwarder::{TracingFilter, TracingForwarder};
 
 // Re-export the primary WebSocket server API
 #[cfg(feature = "websocket")]
