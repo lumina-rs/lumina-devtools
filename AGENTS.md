@@ -89,3 +89,8 @@ human stewarded" section of the README, and the site's `/ai.html` — rather tha
 scattered through commit metadata, and a session URL is account-scoped metadata
 that does not belong in a public history. Write the message as the author of the
 change.
+
+Keep `CHANGELOG.md` `## [Unreleased]` current: every user-visible feature, fix,
+or breaking change gets a bullet under `## [Unreleased]` (`### Breaking`,
+`### Added`, `### Changed`, or `### Fixed`) in the same commit. Skip purely
+internal chores, CI tweaks, and refactors.

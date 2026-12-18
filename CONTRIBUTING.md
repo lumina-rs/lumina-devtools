@@ -62,6 +62,8 @@ It prints the widget tree before and after the interaction and writes the app's 
 
 Building requires a sibling checkout of `lumina` at `../lumina`.
 
+You don't need to edit `CHANGELOG.md` in your PR (concurrent PRs conflict on it); summarize any user-visible change in your PR description and a maintainer will update `## [Unreleased]` on merge.
+
 ## Reporting Vulnerabilities
 
 If you find a security issue, please report it privately via GitHub Security Advisories on the repository. Do not open a public issue for security vulnerabilities. The WebSocket server accepts commands that mutate a running app, so anything that lets an unintended client reach it counts.
