@@ -50,8 +50,17 @@ winit = { version = "0.30", optional = true }
 base64 = "0.22"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
-# WASM bridge (optional, only meaningful on wasm32 targets)
+# WASM bridge & reverse-connect WebSocket client (optional, wasm32)
 wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "CloseEvent",
+    "ErrorEvent",
+    "Location",
+    "MessageEvent",
+    "WebSocket",
+    "Window",
+] }
 
 # MCP server dependencies (optional, behind "mcp" feature)
 rmcp = { version = "3.9", features = ["server", "macros", "transport-io"], optional = true }
@@ -78,6 +87,7 @@ default = ["websocket"]
 websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite"]
 debug-overlay = ["lumina/debug-overlay"]
 wasm-bridge = ["dep:wasm-bindgen"]
+wasm-websocket = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 mcp = [
     "dep:rmcp",
     "dep:tokio",

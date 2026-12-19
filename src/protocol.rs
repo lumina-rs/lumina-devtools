@@ -731,6 +731,64 @@ impl From<lumina::CapturePhase> for WireCapturePhase {
     }
 }
 
+#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+pub(crate) fn is_internal_highlight_overlay(key: &str) -> bool {
+    matches!(key, "__devtools_highlight" | "__inspector_highlight")
+}
+
+#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+pub(crate) fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
+    if node.id == focused_id {
+        node.focused = Some(true);
+        return true;
+    }
+    for child in &mut node.children {
+        if mark_focused(child, focused_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a full widget tree snapshot including visible overlay layers (menus,
+/// dropdowns, tooltips, modals), omitting internal inspector highlight overlays
+/// and tagging the currently focused node if one is present.
+#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+pub(crate) fn snapshot_with_overlays(
+    view_tree: &lumina::ViewTree,
+    focused_id: Option<u64>,
+) -> WidgetSnapshot {
+    let mut snapshot = view_tree.snapshot();
+    for layer in view_tree.overlays() {
+        if is_internal_highlight_overlay(&layer.key) {
+            continue;
+        }
+        snapshot.children.push(layer.tree.snapshot());
+    }
+    if let Some(id) = focused_id {
+        mark_focused(&mut snapshot, id);
+    }
+    snapshot
+}
+
+/// Returns `true` for commands that the host app runner consumes via
+/// `drain_inspector_commands` (highlighting, selection, live style editing,
+/// and explicit snapshot requests).
+#[cfg(feature = "wasm-websocket")]
+pub(crate) fn is_inspector_command(cmd: &InspectorCommand) -> bool {
+    matches!(
+        cmd,
+        InspectorCommand::Highlight { .. }
+            | InspectorCommand::Select { .. }
+            | InspectorCommand::ClearSelection
+            | InspectorCommand::RequestNodeStyle { .. }
+            | InspectorCommand::SetProperty { .. }
+            | InspectorCommand::ClearProperty { .. }
+            | InspectorCommand::ClearAllProperties
+            | InspectorCommand::RequestSnapshot
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

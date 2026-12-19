@@ -44,6 +44,9 @@ pub mod websocket;
 #[cfg(feature = "wasm-bridge")]
 pub mod wasm_bridge;
 
+#[cfg(feature = "wasm-websocket")]
+pub mod wasm_websocket;
+
 #[cfg(feature = "mcp")]
 #[doc(hidden)]
 pub mod mcp;
@@ -62,3 +65,6 @@ pub use tracing_forwarder::{TracingFilter, TracingForwarder};
 pub use input_replay::InjectedInput;
 #[cfg(feature = "websocket")]
 pub use websocket::{DevToolsError, DevToolsServer};
+
+#[cfg(feature = "wasm-websocket")]
+pub use wasm_websocket::WasmDevToolsClient;

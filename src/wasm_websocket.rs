@@ -1,0 +1,733 @@
+//! Reverse-connect WebSocket client for browser (WASM) Lumina apps.
+//!
+//! Browsers cannot bind a listening TCP socket, so desktop tools like Lumina
+//! Builder listen on a local WebSocket port (default `127.0.0.1:9229`) while
+//! browser-hosted Lumina apps dial *out* using [`WasmDevToolsClient`]. Once
+//! connected, both sides speak the exact same [`ProtocolMessage`] JSON
+//! protocol as native [`DevToolsServer`](crate::DevToolsServer).
+//!
+//! Reconnect is automatic with capped exponential backoff so reloading the
+//! browser tab or starting Builder after the page loads attaches seamlessly.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use lumina::ViewTree;
+use tracing::{info, warn};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::Closure;
+use web_sys::{CloseEvent, ErrorEvent, MessageEvent, WebSocket};
+
+use crate::protocol::{
+    InspectorCommand, ProtocolMessage, WireFrameCapture, is_inspector_command,
+    snapshot_with_overlays,
+};
+
+/// Default WebSocket port that Lumina Builder's browser listener binds to.
+pub const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
+
+const INITIAL_RETRY_MS: i32 = 1_000;
+const MAX_RETRY_MS: i32 = 5_000;
+/// Drop outbound snapshots while the browser's WebSocket send buffer exceeds
+/// 512 KiB so a stalled receiver cannot bloat tab memory.
+const MAX_BUFFERED_BYTES: u32 = 512 * 1024;
+
+/// Resolves the target WebSocket URL for a browser-hosted Lumina app.
+///
+/// Precedence:
+/// 1. `?devtools=...` in `search_query` (when present):
+///    - `0`, `false`, `off`, or `none` disables devtools (`None`).
+///    - empty, `1`, `true`, or `on` uses the default URL (`explicit_url` or
+///      `ws://127.0.0.1:<explicit_port or 9229>`).
+///    - a bare port (`9230` or `:9230`) connects to `ws://127.0.0.1:<port>`.
+///    - `ws://...` or `wss://...` connects to that exact URL.
+///    - `host:port` connects to `ws://<host:port>`.
+/// 2. `explicit_url` (normalized to `ws://` / `wss://`).
+/// 3. `ws://127.0.0.1:<explicit_port or 9229>`.
+pub fn resolve_devtools_url(
+    explicit_url: Option<&str>,
+    explicit_port: Option<u16>,
+    search_query: Option<&str>,
+) -> Option<String> {
+    let default_url = explicit_url.and_then(normalize_ws_url).unwrap_or_else(|| {
+        format!(
+            "ws://127.0.0.1:{}",
+            explicit_port.unwrap_or(DEFAULT_DEVTOOLS_PORT)
+        )
+    });
+
+    let Some(param) = search_query.and_then(extract_devtools_query_param) else {
+        return Some(default_url);
+    };
+
+    let trimmed = param.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        return Some(default_url);
+    }
+
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+
+    if let Some(url) = normalize_ws_url(trimmed) {
+        Some(url)
+    } else {
+        warn!(
+            value = trimmed,
+            fallback = %default_url,
+            "Ignoring invalid ?devtools query parameter; falling back to default"
+        );
+        Some(default_url)
+    }
+}
+
+/// Resolves the target WebSocket URL using the current browser page's
+/// `window.location.search` query string.
+pub fn current_browser_devtools_url(
+    explicit_url: Option<&str>,
+    explicit_port: Option<u16>,
+) -> Option<String> {
+    let search = web_sys::window().and_then(|w| w.location().search().ok());
+    resolve_devtools_url(explicit_url, explicit_port, search.as_deref())
+}
+
+fn normalize_ws_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("ws://") {
+        return (!rest.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        return (!rest.is_empty()).then(|| trimmed.to_string());
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        let port: u16 = port_str.parse().ok()?;
+        return Some(format!("ws://127.0.0.1:{port}"));
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return Some(format!("ws://127.0.0.1:{port}"));
+    }
+    Some(format!("ws://{trimmed}"))
+}
+
+fn extract_devtools_query_param(search: &str) -> Option<String> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    if query.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if key == "devtools" {
+            found = Some(percent_decode(value));
+        }
+    }
+    found
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len());
+    let mut bytes = input.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'+' {
+            out.push(b' ');
+        } else if b == b'%' {
+            let Some(h1) = bytes.next() else {
+                out.push(b'%');
+                break;
+            };
+            let Some(h2) = bytes.next() else {
+                out.push(b'%');
+                out.push(h1);
+                break;
+            };
+            if let (Some(v1), Some(v2)) = (hex_nibble(h1), hex_nibble(h2)) {
+                out.push((v1 << 4) | v2);
+            } else {
+                out.push(b'%');
+                out.push(h1);
+                out.push(h2);
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+struct SocketClosures {
+    _onopen: Closure<dyn FnMut()>,
+    _onmessage: Closure<dyn FnMut(MessageEvent)>,
+    _onerror: Closure<dyn FnMut(ErrorEvent)>,
+    _onclose: Closure<dyn FnMut(CloseEvent)>,
+}
+
+struct ClientInner {
+    url: String,
+    socket: Option<WebSocket>,
+    closures: Option<SocketClosures>,
+    connected: bool,
+    stopped: bool,
+    retry_delay_ms: i32,
+    retry_timer_id: Option<i32>,
+    retry_closure: Option<Closure<dyn FnMut()>>,
+    pending_inbound: VecDeque<InspectorCommand>,
+    pending_inspector_commands: VecDeque<InspectorCommand>,
+    frame_capture_enabled: bool,
+    wake_hook: Option<Rc<dyn Fn()>>,
+}
+
+impl ClientInner {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            socket: None,
+            closures: None,
+            connected: false,
+            stopped: false,
+            retry_delay_ms: INITIAL_RETRY_MS,
+            retry_timer_id: None,
+            retry_closure: None,
+            pending_inbound: VecDeque::new(),
+            pending_inspector_commands: VecDeque::new(),
+            frame_capture_enabled: false,
+            wake_hook: None,
+        }
+    }
+
+    fn detach_socket(&mut self) {
+        if let Some(ws) = self.socket.take() {
+            ws.set_onopen(None);
+            ws.set_onmessage(None);
+            ws.set_onerror(None);
+            ws.set_onclose(None);
+            let _ = ws.close();
+        }
+        self.closures = None;
+        self.connected = false;
+        self.frame_capture_enabled = false;
+    }
+
+    fn cancel_retry_timer(&mut self) {
+        if let Some(timer_id) = self.retry_timer_id.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(timer_id);
+        }
+        self.retry_closure = None;
+    }
+
+    fn drain_inspector_commands(&mut self) -> Vec<InspectorCommand> {
+        let mut out: Vec<InspectorCommand> = self.pending_inspector_commands.drain(..).collect();
+        let mut retained = VecDeque::new();
+        while let Some(cmd) = self.pending_inbound.pop_front() {
+            if is_inspector_command(&cmd) {
+                out.push(cmd);
+            } else {
+                retained.push_back(cmd);
+            }
+        }
+        self.pending_inbound = retained;
+        out
+    }
+
+    fn enqueue_inbound_json(&mut self, text: &str) -> bool {
+        match serde_json::from_str::<ProtocolMessage>(text) {
+            Ok(ProtocolMessage::Command(cmd)) => {
+                self.pending_inbound.push_back(cmd);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                warn!("Invalid devtools command JSON from host: {e}");
+                false
+            }
+        }
+    }
+}
+
+/// Reverse-connect WebSocket client for browser (WASM) Lumina apps.
+///
+/// Mirrors the app-facing surface of [`DevToolsServer`](crate::DevToolsServer)
+/// so `lumina-ui`'s app runner can drive desktop and browser devtools through
+/// the same frame loop.
+pub struct WasmDevToolsClient {
+    url: String,
+    inner: Rc<RefCell<ClientInner>>,
+}
+
+impl WasmDevToolsClient {
+    /// Creates a client configured to connect to `url` (e.g. `ws://127.0.0.1:9229`).
+    ///
+    /// Call [`start`](Self::start) to open the socket and enable automatic
+    /// reconnect.
+    pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            url: url.clone(),
+            inner: Rc::new(RefCell::new(ClientInner::new(url))),
+        }
+    }
+
+    /// Returns the WebSocket URL this client connects to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Starts connecting to the configured WebSocket URL.
+    ///
+    /// Returns an error if the browser immediately rejects constructing the
+    /// `WebSocket` (for example, malformed URL or blocked by CSP). Connection
+    /// failures against a listener that is not yet running are retried
+    /// automatically with backoff.
+    pub fn start(&self) -> Result<(), String> {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.stopped = false;
+            inner.retry_delay_ms = INITIAL_RETRY_MS;
+            inner.cancel_retry_timer();
+        }
+        open_socket(&self.inner)
+    }
+
+    /// Stops the client, cancels any pending reconnect timer, and closes the
+    /// active socket.
+    pub fn stop(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.stopped = true;
+        inner.cancel_retry_timer();
+        inner.detach_socket();
+    }
+
+    /// Registers a wake hook invoked when a connection opens, an inbound
+    /// command arrives, or the connection closes.
+    pub fn set_wake_hook(&self, hook: impl Fn() + 'static) {
+        self.inner.borrow_mut().wake_hook = Some(Rc::new(hook));
+    }
+
+    /// Returns `1` while the WebSocket is open, or `0` while disconnected.
+    pub fn connected_clients(&self) -> usize {
+        usize::from(self.inner.borrow().connected)
+    }
+
+    /// Returns whether frame capture streaming has been requested by the
+    /// connected tool.
+    pub fn frame_capture_enabled(&self) -> bool {
+        self.inner.borrow().frame_capture_enabled
+    }
+
+    /// Drains queued inspector commands (`Highlight`, `Select`,
+    /// `ClearSelection`, `RequestNodeStyle`, `SetProperty`, `ClearProperty`,
+    /// `ClearAllProperties`, `RequestSnapshot`) received since the last call.
+    pub fn drain_inspector_commands(&self) -> Vec<InspectorCommand> {
+        self.inner.borrow_mut().drain_inspector_commands()
+    }
+
+    /// Broadcasts an element selection change (from F12 picking or the
+    /// in-process inspector) to the connected tool.
+    pub fn broadcast_selection(&self, id: Option<u64>) {
+        if self.connected_clients() == 0 {
+            return;
+        }
+        self.send_message(&ProtocolMessage::SelectionChanged { id });
+    }
+
+    /// Sends the editable style snapshot for `id` (or
+    /// [`ProtocolMessage::NodeStyleNotFound`] if `id` is no longer present).
+    pub fn send_node_style(&self, view_tree: &ViewTree, id: u64) {
+        if self.connected_clients() == 0 {
+            return;
+        }
+        match view_tree.live_style_snapshot(lumina::ViewId(id)) {
+            Some(style) => self.send_message(&ProtocolMessage::NodeStyle { style }),
+            None => self.send_message(&ProtocolMessage::NodeStyleNotFound { id }),
+        }
+    }
+
+    /// Broadcasts a frame capture with its optional [`lumina::FrameProfile`]
+    /// when frame capture streaming is enabled.
+    pub fn broadcast_frame_capture_with_profile(
+        &self,
+        capture: &lumina::FrameCapture,
+        profile: Option<&lumina::FrameProfile>,
+    ) {
+        if !self.frame_capture_enabled() {
+            return;
+        }
+        let wire = WireFrameCapture::from_capture_and_profile(capture.clone(), profile);
+        self.send_message(&ProtocolMessage::FrameCapture(wire));
+    }
+
+    /// Per-frame update: sends the current widget tree snapshot (when
+    /// connected) and handles internal transport/renderer commands.
+    pub fn tick(&self, view_tree: &ViewTree, mut renderer: Option<&mut lumina::Renderer>) {
+        if self.connected_clients() > 0 {
+            let focused_id = renderer
+                .as_deref()
+                .and_then(|r| view_tree.accessibility_focus(r.interaction_state()))
+                .map(|id| id.0);
+            let snapshot = snapshot_with_overlays(view_tree, focused_id);
+            self.send_message(&ProtocolMessage::Snapshot { root: snapshot });
+        }
+
+        let cmds: Vec<InspectorCommand> = {
+            let mut inner = self.inner.borrow_mut();
+            inner.pending_inbound.drain(..).collect()
+        };
+
+        for cmd in cmds {
+            self.handle_command(cmd, &mut renderer);
+        }
+    }
+
+    fn handle_command(&self, cmd: InspectorCommand, renderer: &mut Option<&mut lumina::Renderer>) {
+        match cmd {
+            InspectorCommand::EnableFrameCapture => {
+                self.inner.borrow_mut().frame_capture_enabled = true;
+            }
+            InspectorCommand::DisableFrameCapture => {
+                self.inner.borrow_mut().frame_capture_enabled = false;
+            }
+            InspectorCommand::SetDebugOverlay { mode } => {
+                #[cfg(feature = "debug-overlay")]
+                if let Some(r) = renderer {
+                    r.compositor_mut().set_debug_overlay(mode.into());
+                }
+                #[cfg(not(feature = "debug-overlay"))]
+                {
+                    let _ = (mode, renderer);
+                    warn!("SetDebugOverlay requires the debug-overlay feature");
+                }
+            }
+            InspectorCommand::RequestWindowInfo => {
+                if let Some(r) = renderer
+                    && let Some(info) = r.window_content_origin()
+                {
+                    self.send_message(&ProtocolMessage::WindowInfo {
+                        content_x: info.0,
+                        content_y: info.1,
+                        content_width: info.2,
+                        content_height: info.3,
+                        scale_factor: info.4,
+                    });
+                }
+            }
+            InspectorCommand::Resize { width, height } => {
+                if let Some(r) = renderer
+                    && !r.request_inner_size(width, height)
+                {
+                    warn!("Resize request rejected: {width}x{height}");
+                }
+            }
+            InspectorCommand::InjectInput { seq, .. } => {
+                self.send_message(&ProtocolMessage::InputAck {
+                    seq,
+                    error: Some("Synthetic input replay is not supported on wasm32".into()),
+                });
+            }
+            InspectorCommand::CaptureScreenshot => {
+                self.send_message(&ProtocolMessage::ScreenshotFailed {
+                    reason: "Swapchain screenshot readback is not supported over wasm-websocket"
+                        .into(),
+                });
+            }
+            InspectorCommand::StartContinuityRecording
+            | InspectorCommand::StopContinuityRecording => {
+                self.send_message(&ProtocolMessage::ContinuityFailed {
+                    reason: "Continuity recording is not supported over wasm-websocket".into(),
+                });
+            }
+            InspectorCommand::EnableTracing { .. } | InspectorCommand::DisableTracing => {}
+            other if is_inspector_command(&other) => {
+                self.inner
+                    .borrow_mut()
+                    .pending_inspector_commands
+                    .push_back(other);
+            }
+            _ => {}
+        }
+    }
+
+    fn send_message(&self, msg: &ProtocolMessage) {
+        let json = match serde_json::to_string(msg) {
+            Ok(json) => json,
+            Err(e) => {
+                warn!("Failed to serialize devtools message: {e}");
+                return;
+            }
+        };
+
+        let inner = self.inner.borrow();
+        let Some(ws) = inner.socket.as_ref() else {
+            return;
+        };
+        if !inner.connected || ws.ready_state() != WebSocket::OPEN {
+            return;
+        }
+        if ws.buffered_amount() > MAX_BUFFERED_BYTES {
+            return;
+        }
+        if let Err(err) = ws.send_with_str(&json) {
+            warn!("Failed to send devtools WebSocket frame: {err:?}");
+        }
+    }
+}
+
+impl Drop for WasmDevToolsClient {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn invoke_wake(inner: &Rc<RefCell<ClientInner>>) {
+    let hook = inner.borrow().wake_hook.clone();
+    if let Some(wake) = hook {
+        wake();
+    }
+}
+
+fn open_socket(inner: &Rc<RefCell<ClientInner>>) -> Result<(), String> {
+    let url = {
+        let mut st = inner.borrow_mut();
+        if st.stopped {
+            return Ok(());
+        }
+        st.detach_socket();
+        st.url.clone()
+    };
+
+    let ws = WebSocket::new(&url)
+        .map_err(|e| format!("Failed to open devtools WebSocket to {url}: {e:?}"))?;
+
+    let onopen = {
+        let inner = Rc::clone(inner);
+        let url_for_log = url.clone();
+        Closure::wrap(Box::new(move || {
+            {
+                let mut st = inner.borrow_mut();
+                if st.stopped {
+                    return;
+                }
+                st.connected = true;
+                st.retry_delay_ms = INITIAL_RETRY_MS;
+            }
+            info!("DevTools connected to {url_for_log}");
+            invoke_wake(&inner);
+        }) as Box<dyn FnMut()>)
+    };
+
+    let onmessage = {
+        let inner = Rc::clone(inner);
+        Closure::wrap(Box::new(move |event: MessageEvent| {
+            let Some(text) = event.data().as_string() else {
+                return;
+            };
+            let accepted = inner.borrow_mut().enqueue_inbound_json(&text);
+            if accepted {
+                invoke_wake(&inner);
+            }
+        }) as Box<dyn FnMut(MessageEvent)>)
+    };
+
+    let onerror = Closure::wrap(Box::new(move |_event: ErrorEvent| {
+        // Browser always follows an error on a failed connect with `onclose`,
+        // which schedules the reconnect timer.
+    }) as Box<dyn FnMut(ErrorEvent)>);
+
+    let onclose = {
+        let inner = Rc::clone(inner);
+        Closure::wrap(Box::new(move |_event: CloseEvent| {
+            let should_reconnect = {
+                let mut st = inner.borrow_mut();
+                st.detach_socket();
+                !st.stopped
+            };
+            invoke_wake(&inner);
+            if should_reconnect {
+                schedule_reconnect(&inner);
+            }
+        }) as Box<dyn FnMut(CloseEvent)>)
+    };
+
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+    let mut st = inner.borrow_mut();
+    st.socket = Some(ws);
+    st.closures = Some(SocketClosures {
+        _onopen: onopen,
+        _onmessage: onmessage,
+        _onerror: onerror,
+        _onclose: onclose,
+    });
+    Ok(())
+}
+
+fn schedule_reconnect(inner: &Rc<RefCell<ClientInner>>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+
+    let delay_ms = {
+        let mut st = inner.borrow_mut();
+        if st.stopped || st.retry_timer_id.is_some() {
+            return;
+        }
+        let delay = st.retry_delay_ms;
+        st.retry_delay_ms = (delay.saturating_mul(2)).min(MAX_RETRY_MS);
+        delay
+    };
+
+    let inner_cb = Rc::clone(inner);
+    let cb = Closure::wrap(Box::new(move || {
+        {
+            let mut st = inner_cb.borrow_mut();
+            st.retry_timer_id = None;
+            st.retry_closure = None;
+            if st.stopped {
+                return;
+            }
+        }
+        if let Err(err) = open_socket(&inner_cb) {
+            warn!("{err}");
+            schedule_reconnect(&inner_cb);
+        }
+    }) as Box<dyn FnMut()>);
+
+    if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        cb.as_ref().unchecked_ref(),
+        delay_ms,
+    ) {
+        let mut st = inner.borrow_mut();
+        st.retry_timer_id = Some(timer_id);
+        st.retry_closure = Some(cb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_url_defaults_and_explicit_overrides() {
+        assert_eq!(
+            resolve_devtools_url(None, None, None).as_deref(),
+            Some("ws://127.0.0.1:9229")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), None).as_deref(),
+            Some("ws://127.0.0.1:9230")
+        );
+        assert_eq!(
+            resolve_devtools_url(Some("localhost:9400"), Some(9230), None).as_deref(),
+            Some("ws://localhost:9400")
+        );
+        assert_eq!(
+            resolve_devtools_url(Some("wss://inspect.example.com/ws"), None, None).as_deref(),
+            Some("wss://inspect.example.com/ws")
+        );
+    }
+
+    #[test]
+    fn resolve_url_parses_query_param_variants_and_disable_flags() {
+        assert_eq!(
+            resolve_devtools_url(None, None, Some("?devtools=9235")).as_deref(),
+            Some("ws://127.0.0.1:9235")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, None, Some("?foo=bar&devtools=:9240&baz=1")).as_deref(),
+            Some("ws://127.0.0.1:9240")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, None, Some("?devtools=ws%3A%2F%2F127.0.0.1%3A9241"))
+                .as_deref(),
+            Some("ws://127.0.0.1:9241")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools")).as_deref(),
+            Some("ws://127.0.0.1:9230")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools=true")).as_deref(),
+            Some("ws://127.0.0.1:9230")
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools=off")),
+            None
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools=0")),
+            None
+        );
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools=false")),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_url_invalid_query_falls_back_to_default() {
+        assert_eq!(
+            resolve_devtools_url(None, Some(9230), Some("?devtools=http://bad")).as_deref(),
+            Some("ws://127.0.0.1:9230")
+        );
+    }
+
+    #[test]
+    fn client_inner_routes_inspector_commands_before_renderer_commands() {
+        let mut inner = ClientInner::new("ws://127.0.0.1:9229".into());
+        assert!(inner.enqueue_inbound_json(r#"{"type":"Command","method":"Highlight","id":7}"#));
+        assert!(inner.enqueue_inbound_json(r#"{"type":"Command","method":"EnableFrameCapture"}"#));
+        assert!(
+            inner.enqueue_inbound_json(r#"{"type":"Command","method":"RequestNodeStyle","id":7}"#)
+        );
+        assert!(!inner.enqueue_inbound_json(r#"{"type":"Unknown"}"#));
+
+        let inspector = inner.drain_inspector_commands();
+        assert_eq!(inspector.len(), 2);
+        assert!(matches!(
+            inspector[0],
+            InspectorCommand::Highlight { id: 7 }
+        ));
+        assert!(matches!(
+            inspector[1],
+            InspectorCommand::RequestNodeStyle { id: 7 }
+        ));
+        assert_eq!(inner.pending_inbound.len(), 1);
+        assert!(matches!(
+            inner.pending_inbound.front(),
+            Some(InspectorCommand::EnableFrameCapture)
+        ));
+    }
+}

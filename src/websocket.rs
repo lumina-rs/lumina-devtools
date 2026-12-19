@@ -51,9 +51,7 @@ use tungstenite::Error as WsError;
 use tungstenite::{Message, WebSocket};
 
 use crate::input_replay::{self, InjectedInput};
-use crate::protocol::{
-    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
-};
+use crate::protocol::{InspectorCommand, ProtocolMessage, SyntheticInput, WireFrameCapture};
 use crate::tracing_forwarder::{TracingFilter, TracingForwarder};
 use base64::Engine;
 use lumina::layout::ViewTree;
@@ -621,20 +619,7 @@ impl DevToolsServer {
             return;
         }
 
-        let mut snapshot = view_tree.snapshot();
-        // Merge overlay trees (open menus, dropdowns, tooltips, modals)
-        // so that list_elements sees all visible content, while skipping
-        // internal inspector/devtools highlight overlays so highlighting an
-        // element never pollutes the snapshot tree.
-        for layer in view_tree.overlays() {
-            if is_internal_highlight_overlay(&layer.key) {
-                continue;
-            }
-            snapshot.children.push(layer.tree.snapshot());
-        }
-        if let Some(id) = focused_id {
-            mark_focused(&mut snapshot, id);
-        }
+        let snapshot = crate::protocol::snapshot_with_overlays(view_tree, focused_id);
         let msg = ProtocolMessage::Snapshot { root: snapshot };
 
         match serde_json::to_string(&msg) {
@@ -833,26 +818,6 @@ impl Drop for DevToolsServer {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Returns `true` for internal highlight overlays that should not appear in
-/// exported widget snapshots.
-fn is_internal_highlight_overlay(key: &str) -> bool {
-    matches!(key, "__devtools_highlight" | "__inspector_highlight")
-}
-
-/// Marks the widget whose ID matches `focused_id` in `node` or its subtree.
-fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
-    if node.id == focused_id {
-        node.focused = Some(true);
-        return true;
-    }
-    for child in &mut node.children {
-        if mark_focused(child, focused_id) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Background thread: accepts WebSocket connections, broadcasts outbound
@@ -1070,6 +1035,7 @@ fn read_client_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::WidgetSnapshot;
 
     fn inject(server: &DevToolsServer, seq: u64, input: SyntheticInput) {
         server.handle_command(InspectorCommand::InjectInput { seq, input }, &mut None);
@@ -1319,12 +1285,12 @@ mod tests {
         root.id = 1;
         root.children = vec![node2, node3];
 
-        assert!(mark_focused(&mut root, 4));
+        assert!(crate::protocol::mark_focused(&mut root, 4));
         assert_eq!(root.focused, None);
         assert_eq!(root.children[0].focused, None);
         assert_eq!(root.children[1].focused, None);
         assert_eq!(root.children[1].children[0].focused, Some(true));
-        assert!(!mark_focused(&mut root, 99));
+        assert!(!crate::protocol::mark_focused(&mut root, 99));
     }
 
     #[test]

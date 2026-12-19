@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional `wasm-websocket` feature and `WasmDevToolsClient` reverse-connect browser WebSocket adapter (`resolve_devtools_url`, `current_browser_devtools_url`) so browser/WASM Lumina apps can connect out to desktop tools such as Lumina Builder's Live Connect listener with automatic reconnect backoff.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
