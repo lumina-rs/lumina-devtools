@@ -4,7 +4,7 @@ This document describes the JSON message format used between Lumina apps and ins
 
 ## Connection
 
-A Lumina app with devtools enabled listens on a WebSocket port (default `9229`). While a tool is connected, the app sends a full `Snapshot` after every frame it renders, so a tool always holds the current tree; tools send `Command` messages to interact with the app. A tool that connects wakes the app, and its first snapshot arrives with the next frame. When the last tool disconnects, the server wakes the app so stale remote highlights clear immediately; with no tool connected the app builds no snapshots at all.
+A desktop Lumina app with devtools enabled listens on a WebSocket port (default `9229`). Browser (`wasm32`) apps reverse the TCP direction because browsers cannot bind a listening socket: the desktop tool (such as Lumina Builder in **Listen for Browser** mode) binds `127.0.0.1:9229`, and the browser app dials out via `WasmDevToolsClient` (`?devtools=<port|url|off>`). Once connected, both directions speak the exact same JSON protocol. While a tool is connected, the app sends a full `Snapshot` after every frame it renders, so a tool always holds the current tree; tools send `Command` messages to interact with the app. A tool that connects wakes the app, and its first snapshot arrives with the next frame. When the last tool disconnects, the transport wakes the app so stale remote highlights and live overrides clear immediately; with no tool connected the app builds no snapshots at all.
 
 The tree is not sent as diffs. A rebuild gives every view a new `id`, so a diff could not match the views of two frames, and building the snapshot is most of the cost of sending it.
 

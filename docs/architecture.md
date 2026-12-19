@@ -31,7 +31,10 @@
 │                      ProtocolMessage, WireFrameCapture      │
 │                                                             │
 │  websocket ───────── Local WS server on background thread   │
-│                      (default port 9229)                    │
+│                      (default port 9229, native)            │
+│                                                             │
+│  wasm_websocket ──── Reverse-connect WS client (`wasm32`,   │
+│                      auto-reconnect backoff)                │
 │                                                             │
 │  input_replay ────── SyntheticInput → winit / Lumina events │
 │                                                             │
@@ -106,6 +109,14 @@ A `tracing_subscriber::Layer` that serializes spans and events into `SpanOpen`, 
 ### `mcp`
 
 The `lumina-mcp` binary (feature: `mcp`). Manages launching an app on a chosen port, connecting over WebSocket, injecting input, reading back screenshots, recording continuity, and summarizing frame/tracing snapshots for AI agents.
+
+### `wasm_websocket`
+
+Browser reverse-connect WebSocket client (feature: `wasm-websocket`, off by default).
+
+- Browsers cannot bind a listening TCP socket, so `WasmDevToolsClient` dials out via `web_sys::WebSocket` to a listening desktop tool (such as Lumina Builder's **Listen for Browser** mode on `ws://127.0.0.1:9229`)
+- Resolves its target from `?devtools=<port|url|off>` → `AppBuilder::devtools_url` → `ws://127.0.0.1:<port|9229>`
+- Retries with capped exponential backoff (1s → 5s), invokes the app's wake hook on open/message/close, and mirrors `DevToolsServer`'s frame-loop surface (`drain_inspector_commands`, `send_node_style`, `broadcast_selection`, `tick`) so `lumina-ui` drives both desktop and browser devtools through the same path
 
 ### `wasm_bridge`
 

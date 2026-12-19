@@ -1,26 +1,30 @@
 //! Developer tooling and remote inspection for Lumina UIs.
 //!
 //! `lumina-devtools` provides transport adapters that expose Lumina's inspector
-//! API to external tools over WebSocket or WASM bridge. It sits between the
-//! `lumina` core (which produces widget tree snapshots and events) and frontends
-//! like Lumina Builder, browser DevTools extensions, or CLI debuggers.
+//! API to external tools over WebSocket (both native server and browser WASM
+//! reverse-connect client) or WASM/JS bridge. It sits between the `lumina` core
+//! (which produces widget tree snapshots and events) and frontends like Lumina
+//! Builder, `lumina-mcp`, browser DevTools extensions, or CLI debuggers.
 //!
 //! # Architecture
 //!
 //! ```text
-//! Frontends (Lumina Builder, browser extension, CLI)
+//! Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
 //!     │
 //!     ▼
 //! lumina-devtools (this crate)
-//! ├── protocol    ── JSON message format
-//! ├── websocket   ── WebSocket server adapter
-//! └── wasm_bridge ── WASM/JS bridge adapter
+//! ├── protocol       ── JSON message format
+//! ├── websocket      ── native WebSocket server adapter (`DevToolsServer`)
+//! ├── wasm_websocket ── browser reverse-connect WS client (`WasmDevToolsClient`)
+//! └── wasm_bridge    ── WASM/JS bridge adapter
 //!     │
 //!     ▼
 //! lumina core (Inspector, ViewTree, InspectorData)
 //! ```
 //!
 //! # Quick Start
+//!
+//! ## Desktop (native WebSocket server, default `websocket` feature)
 //!
 //! ```ignore
 //! use lumina_devtools::DevToolsServer;
@@ -31,6 +35,23 @@
 //!
 //! // In your render loop (one call per frame):
 //! devtools.tick(&view_tree, Some(&mut renderer));
+//! ```
+//!
+//! ## Browser / WASM (reverse-connect client, `wasm-websocket` feature)
+//!
+//! Browsers cannot bind a listening TCP socket, so desktop tools like Lumina
+//! Builder listen locally (default `ws://127.0.0.1:9229`) while browser apps
+//! dial out with [`WasmDevToolsClient`]:
+//!
+//! ```ignore
+//! use lumina_devtools::wasm_websocket::{WasmDevToolsClient, current_browser_devtools_url};
+//!
+//! if let Some(url) = current_browser_devtools_url(None, None) {
+//!     let devtools = WasmDevToolsClient::new(url);
+//!     devtools.set_wake_hook(|| { /* window.request_redraw() */ });
+//!     let _ = devtools.start();
+//!     // Each frame: drain_inspector_commands() before layout, tick() after render.
+//! }
 //! ```
 
 pub mod protocol;

@@ -13,6 +13,7 @@ cargo build                          # build (library crate, no binary)
 cargo test                           # run tests
 cargo clippy                         # lint
 cargo fmt --check                    # check formatting
+cargo check --no-default-features --features wasm-websocket,debug-overlay --target wasm32-unknown-unknown  # WASM reverse-WS client
 cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown   # WASM bridge
 ```
 
@@ -28,8 +29,9 @@ Frontends (Lumina Builder, browser extension, CLI)
     ▼
 lumina-devtools (this crate)
 ├── protocol    ── WidgetSnapshot, InspectorCommand, ProtocolMessage
-├── websocket   ── WebSocket server on background thread (feature: websocket, default)
-└── wasm_bridge ── wasm-bindgen exports for JS (feature: wasm-bridge, off by default)
+├── websocket      ── WebSocket server on background thread (feature: websocket, default)
+├── wasm_websocket ── browser reverse-connect WebSocket client (feature: wasm-websocket, off by default)
+└── wasm_bridge    ── wasm-bindgen exports for JS (feature: wasm-bridge, off by default)
     │
     ▼
 lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorCommand)
@@ -41,6 +43,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorComman
 - **`websocket`** — Local WebSocket server (default port 9229). Spawns a background thread, communicates with the main render loop via channels. Uses `tungstenite`. `tick` sends a full snapshot every rendered frame while a tool is connected and builds none while nobody is; the tree is never sent as diffs (a rebuild gives every view a new id, so frames could not be matched). Also queues input injected by tools; the app replays it via `DevToolsServer::drain_input` and acknowledges it on the next `tick`.
 - **`input_replay`** — Expands `SyntheticInput` (window-content coordinates) into winit `WindowEvent`s for pointer/wheel input and Lumina `TextInputEvent`s for keys (winit key events cannot be constructed outside winit).
 - **`mcp`** — The `lumina-mcp` binary. Drives the app purely over the protocol: no OS-level input automation, no window positions. Window screenshots come from the app's own swapchain readback (`Renderer::request_screenshot`); full-screen screenshots ask the XDG portal first, then `spectacle`, `gnome-screenshot`, `grim`, `import`. This is what keeps it working on Wayland, where window positions do not exist and XTest injection is compositor-dependent.
+- **`wasm_websocket`** — Reverse-connect `web_sys::WebSocket` client (`WasmDevToolsClient`) with capped exponential backoff and `?devtools=<port|url|off>` URL resolution, allowing browser-hosted Lumina apps to connect out to Lumina Builder's **Listen for Browser** mode over the same JSON protocol.
 - **`wasm_bridge`** — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions inspecting canvas-rendered Lumina apps. Only compiled on `wasm32` targets.
 
 ### Key Types

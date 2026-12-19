@@ -3,7 +3,7 @@
 //! Install this layer in your subscriber to stream structured tracing data
 //! to connected WebSocket clients. The layer captures span open/close and
 //! event data, serializes them as [`ProtocolMessage`] variants, and sends
-//! them through an `mpsc` channel to the [`DevToolsServer`].
+//! them through an `mpsc` channel to `DevToolsServer`.
 //!
 //! # Flow
 //!
@@ -25,7 +25,6 @@
 //!   target prefix (e.g., `"lumina::"`) and minimum level.
 //!
 //! [`ProtocolMessage`]: crate::protocol::ProtocolMessage
-//! [`DevToolsServer`]: crate::websocket::DevToolsServer
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

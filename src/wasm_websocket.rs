@@ -4,10 +4,34 @@
 //! Builder listen on a local WebSocket port (default `127.0.0.1:9229`) while
 //! browser-hosted Lumina apps dial *out* using [`WasmDevToolsClient`]. Once
 //! connected, both sides speak the exact same [`ProtocolMessage`] JSON
-//! protocol as native [`DevToolsServer`](crate::DevToolsServer).
+//! protocol as native `DevToolsServer`.
 //!
 //! Reconnect is automatic with capped exponential backoff so reloading the
 //! browser tab or starting Builder after the page loads attaches seamlessly.
+//!
+//! # Usage
+//!
+//! `lumina-ui` apps built for `wasm32` with `--features devtools` wire this
+//! client automatically. Custom `lumina` web apps can drive it directly:
+//!
+//! ```ignore
+//! use lumina_devtools::wasm_websocket::{WasmDevToolsClient, current_browser_devtools_url};
+//!
+//! // Resolves ?devtools=<port|url|off> → explicit_url → ws://127.0.0.1:<port|9229>
+//! if let Some(url) = current_browser_devtools_url(None, None) {
+//!     let client = WasmDevToolsClient::new(url);
+//!     client.set_wake_hook(|| { /* window.request_redraw() */ });
+//!     let _ = client.start();
+//!
+//!     // Top of each frame (before layout):
+//!     for cmd in client.drain_inspector_commands() {
+//!         // apply Highlight / Select / RequestNodeStyle / SetProperty / ...
+//!     }
+//!
+//!     // After rendering:
+//!     client.tick(&view_tree, Some(&mut renderer));
+//! }
+//! ```
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -277,9 +301,8 @@ impl ClientInner {
 
 /// Reverse-connect WebSocket client for browser (WASM) Lumina apps.
 ///
-/// Mirrors the app-facing surface of [`DevToolsServer`](crate::DevToolsServer)
-/// so `lumina-ui`'s app runner can drive desktop and browser devtools through
-/// the same frame loop.
+/// Mirrors the app-facing surface of `DevToolsServer` so `lumina-ui`'s app
+/// runner can drive desktop and browser devtools through the same frame loop.
 pub struct WasmDevToolsClient {
     url: String,
     inner: Rc<RefCell<ClientInner>>,

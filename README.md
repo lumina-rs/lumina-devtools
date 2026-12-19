@@ -11,11 +11,12 @@ Lumina DevTools bridges Lumina's in-process inspector, profiler, and tracing pri
 - **Frame profiling & GPU debug overlays** — streams compositor `FrameCapture` + CPU/damage/text-cache `WireFrameProfile` telemetry (`get_frame_stats`) and switches GPU debug overlay modes (`debug-overlay` feature)
 - **Structured tracing forwarding** — forwards `tracing` spans and events (`TracingForwarder`) to connected tools
 - **Protocol-driven input, screenshots, and motion continuity** — replays pointer/wheel/keyboard input in window-content coordinates, reads back swapchain PNG screenshots, and checks motion continuity across interactions
+- **Browser WASM reverse-connect (`wasm-websocket`)** — `WasmDevToolsClient` dials out from browser-hosted Lumina apps to a listening desktop tool (such as Lumina Builder's **Listen for Browser** mode) with automatic reconnect backoff and `?devtools=<port|url|off>` overrides
 - **WASM bridge** — exports the inspector protocol to JavaScript via `wasm-bindgen` for browser DevTools extensions
 
 ## Quick Start
 
-Apps built on `lumina-ui` with `--features devtools` start and wire `DevToolsServer` automatically, listening on port `9229` by default (configurable via `AppBuilder::devtools_port(port)` or the `LUMINA_DEVTOOLS_PORT` environment variable).
+Apps built on `lumina-ui` with `--features devtools` wire devtools automatically: on desktop they start `DevToolsServer` on port `9229` by default (`AppBuilder::devtools_port(port)` or `LUMINA_DEVTOOLS_PORT`), and on `wasm32` they start `WasmDevToolsClient` dialing `ws://127.0.0.1:9229` (`AppBuilder::devtools_url(url)` or `?devtools=<port|url|off>`) to attach to Lumina Builder's **Listen for Browser** mode.
 
 For custom `lumina` apps integrating `lumina-devtools` directly:
 
@@ -123,7 +124,8 @@ Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
     ▼
 lumina-devtools (this crate)
 ├── protocol          ── transport-agnostic JSON message types (public)
-├── websocket         ── background-thread WebSocket server (default port 9229)
+├── websocket         ── native background-thread WebSocket server (default port 9229)
+├── wasm_websocket    ── browser reverse-connect WebSocket client (`wasm32`)
 ├── tracing_forwarder ── tracing_subscriber Layer forwarding spans & events
 ├── wasm_bridge       ── wasm-bindgen exports for browser extensions (wasm32)
 └── internal: input_replay (winit/Lumina event expansion) & mcp (`lumina-mcp` binary)
@@ -161,6 +163,7 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
+| `wasm-websocket` | no | Browser reverse-connect WebSocket client (`WasmDevToolsClient`) for `wasm32` apps |
 | `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
 | `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) |
 | `mcp` | no | `lumina-mcp` binary: MCP server for AI agents |
@@ -179,6 +182,7 @@ Or build from a source checkout:
 cargo build                                  # default library (websocket)
 cargo build --release --features mcp --bin lumina-mcp
 cargo test --all-features
+cargo check --no-default-features --features wasm-websocket,debug-overlay --target wasm32-unknown-unknown
 cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
 
