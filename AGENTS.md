@@ -97,3 +97,12 @@ Keep `CHANGELOG.md` `## [Unreleased]` current: every user-visible feature, fix,
 or breaking change gets a bullet under `## [Unreleased]` (`### Breaking`,
 `### Added`, `### Changed`, or `### Fixed`) in the same commit. Skip purely
 internal chores, CI tweaks, and refactors.
+
+Keep documentation in sync as part of the same task (never wait to be asked):
+- **Rustdoc & README:** update rustdoc on new or changed protocol types, MCP
+  tools, and feature flags, plus `README.md` (tool table, CLI flags, transport
+  modes).
+- **Website (`../lumina-website`):** when adding or changing user-facing MCP
+  tools, Live Connect modes, or setup flags, update `docs/getting-started.html`
+  and `docs-src/builder/live-connect.md` in `../lumina-website` and run
+  `./build.sh docs`. Skip internal refactors and narrow bugfixes.
