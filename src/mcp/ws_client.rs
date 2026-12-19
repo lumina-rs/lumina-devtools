@@ -4,13 +4,17 @@
 //! The MCP server uses this to query the widget tree and send commands.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Notify, oneshot};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use lumina::tools::ContinuityReport;
@@ -102,11 +106,14 @@ struct ClientState {
     tracing_tx: Option<tokio::sync::mpsc::UnboundedSender<ProtocolMessage>>,
 }
 
-/// Async WebSocket client to a running Lumina app's devtools server.
+/// Async WebSocket client to a running Lumina app's devtools server (or an
+/// accepted reverse-connect browser WASM client).
 pub struct DevToolsClient {
     state: Arc<Mutex<ClientState>>,
     cmd_tx: tokio::sync::mpsc::Sender<String>,
     next_input_seq: AtomicU64,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
 }
 
 impl DevToolsClient {
@@ -116,6 +123,36 @@ impl DevToolsClient {
             .await
             .map_err(|e| ClientError::ConnectionFailed(e.to_string()))?;
 
+        Ok(Self::from_ws_stream(ws_stream))
+    }
+
+    /// Accepts one incoming WebSocket connection on `listener` (used for
+    /// reverse-connect browser WASM apps running `WasmDevToolsClient`).
+    pub async fn accept(listener: &TcpListener) -> Result<(Self, SocketAddr), ClientError> {
+        let (stream, peer) = listener
+            .accept()
+            .await
+            .map_err(|e| ClientError::ConnectionFailed(e.to_string()))?;
+        let ws_stream = tokio_tungstenite::accept_async(stream)
+            .await
+            .map_err(|e| ClientError::ConnectionFailed(e.to_string()))?;
+        Ok((Self::from_ws_stream(ws_stream), peer))
+    }
+
+    /// Returns `true` once the underlying WebSocket read loop has ended.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns a handle notified once the underlying WebSocket connection closes.
+    pub fn closed_signal(&self) -> Arc<Notify> {
+        Arc::clone(&self.closed_notify)
+    }
+
+    fn from_ws_stream<S>(ws_stream: WebSocketStream<S>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut ws_sink, mut ws_stream_rx) = ws_stream.split();
 
         let state = Arc::new(Mutex::new(ClientState {
@@ -129,6 +166,8 @@ impl DevToolsClient {
             frame_capture_tx: None,
             tracing_tx: None,
         }));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(Notify::new());
 
         // Channel for sending messages to the WebSocket
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(32);
@@ -144,6 +183,8 @@ impl DevToolsClient {
 
         // Spawn task to read inbound messages
         let read_state = Arc::clone(&state);
+        let read_closed = Arc::clone(&closed);
+        let read_notify = Arc::clone(&closed_notify);
         let read_handle = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_stream_rx.next().await {
                 if let Message::Text(text) = msg {
@@ -236,18 +277,22 @@ impl DevToolsClient {
                     }
                 }
             }
-            // Connection closed — mark state
+            // Connection closed — mark state and wake anyone awaiting disconnect
+            read_closed.store(true, Ordering::Release);
+            read_notify.notify_waiters();
             drop(sink_handle);
         });
 
         // Detach the read task
         drop(read_handle);
 
-        Ok(Self {
+        Self {
             state,
             cmd_tx,
             next_input_seq: AtomicU64::new(1),
-        })
+            closed,
+            closed_notify,
+        }
     }
 
     /// Sends `cmd` and waits up to [`REPLY_TIMEOUT`] for a reply registered on
@@ -635,6 +680,8 @@ mod tests {
             })),
             cmd_tx,
             next_input_seq: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+            closed_notify: Arc::new(Notify::new()),
         }
     }
 

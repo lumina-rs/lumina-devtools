@@ -37,14 +37,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use base64::Engine;
 use lumina::ViewTree;
+use lumina::tools::ContinuityRecorder;
 use tracing::{info, warn};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{CloseEvent, ErrorEvent, MessageEvent, WebSocket};
+use web_time::Instant;
 
+use crate::input_replay::{self, InjectedInput};
 use crate::protocol::{
-    InspectorCommand, ProtocolMessage, WireFrameCapture, is_inspector_command,
+    InspectorCommand, ProtocolMessage, SyntheticInput, WireFrameCapture, is_inspector_command,
     snapshot_with_overlays,
 };
 
@@ -215,6 +219,12 @@ struct SocketClosures {
     _onclose: Closure<dyn FnMut(CloseEvent)>,
 }
 
+struct ContinuityRecording {
+    recorder: ContinuityRecorder,
+    last_frame: Option<Instant>,
+    stop_requested: bool,
+}
+
 struct ClientInner {
     url: String,
     socket: Option<WebSocket>,
@@ -226,6 +236,9 @@ struct ClientInner {
     retry_closure: Option<Closure<dyn FnMut()>>,
     pending_inbound: VecDeque<InspectorCommand>,
     pending_inspector_commands: VecDeque<InspectorCommand>,
+    pending_input: VecDeque<(u64, SyntheticInput)>,
+    replayed_acks: Vec<u64>,
+    continuity: Option<ContinuityRecording>,
     frame_capture_enabled: bool,
     wake_hook: Option<Rc<dyn Fn()>>,
 }
@@ -243,6 +256,9 @@ impl ClientInner {
             retry_closure: None,
             pending_inbound: VecDeque::new(),
             pending_inspector_commands: VecDeque::new(),
+            pending_input: VecDeque::new(),
+            replayed_acks: Vec::new(),
+            continuity: None,
             frame_capture_enabled: false,
             wake_hook: None,
         }
@@ -259,6 +275,9 @@ impl ClientInner {
         self.closures = None;
         self.connected = false;
         self.frame_capture_enabled = false;
+        self.pending_input.clear();
+        self.replayed_acks.clear();
+        self.continuity = None;
     }
 
     fn cancel_retry_timer(&mut self) {
@@ -368,6 +387,39 @@ impl WasmDevToolsClient {
         self.inner.borrow().frame_capture_enabled
     }
 
+    /// Returns input tools have asked the app to replay, ready to dispatch.
+    ///
+    /// Call this at the top of each frame, before layout, and dispatch every
+    /// event: [`InjectedInput::Window`] through the window-event handler and
+    /// [`InjectedInput::Text`] through `Renderer::dispatch_text_input`.
+    /// [`tick`](Self::tick) acknowledges each drained item once the frame has
+    /// rendered. Inspector commands received alongside injected input are
+    /// preserved for [`drain_inspector_commands`](Self::drain_inspector_commands).
+    pub fn drain_input(&self, mut renderer: Option<&mut lumina::Renderer>) -> Vec<InjectedInput> {
+        self.handle_commands(&mut renderer);
+        let scale_factor = renderer
+            .as_deref()
+            .map_or(1.0, |r| f64::from(r.scale_factor()));
+        let queued: Vec<(u64, SyntheticInput)> = {
+            let mut inner = self.inner.borrow_mut();
+            inner.pending_input.drain(..).collect()
+        };
+        let mut events = Vec::new();
+        for (seq, input) in queued {
+            match input_replay::expand(&input, scale_factor) {
+                Ok(expanded) => {
+                    events.extend(expanded);
+                    self.inner.borrow_mut().replayed_acks.push(seq);
+                }
+                Err(reason) => self.send_message(&ProtocolMessage::InputAck {
+                    seq,
+                    error: Some(reason),
+                }),
+            }
+        }
+        events
+    }
+
     /// Drains queued inspector commands (`Highlight`, `Select`,
     /// `ClearSelection`, `RequestNodeStyle`, `SetProperty`, `ClearProperty`,
     /// `ClearAllProperties`, `RequestSnapshot`) received since the last call.
@@ -410,9 +462,12 @@ impl WasmDevToolsClient {
         self.send_message(&ProtocolMessage::FrameCapture(wire));
     }
 
-    /// Per-frame update: sends the current widget tree snapshot (when
-    /// connected) and handles internal transport/renderer commands.
+    /// Per-frame update: publishes any completed async swapchain screenshot,
+    /// sends the current widget tree snapshot (when connected), handles
+    /// internal commands, samples continuity recordings, and acknowledges
+    /// input replayed on this frame.
     pub fn tick(&self, view_tree: &ViewTree, mut renderer: Option<&mut lumina::Renderer>) {
+        self.publish_screenshot(renderer.as_deref_mut());
         if self.connected_clients() > 0 {
             let focused_id = renderer
                 .as_deref()
@@ -422,13 +477,76 @@ impl WasmDevToolsClient {
             self.send_message(&ProtocolMessage::Snapshot { root: snapshot });
         }
 
+        self.handle_commands(&mut renderer);
+        self.record_continuity(view_tree);
+        self.ack_replayed_input();
+    }
+
+    fn publish_screenshot(&self, renderer: Option<&mut lumina::Renderer>) {
+        let Some(result) = renderer.and_then(|r| r.take_screenshot()) else {
+            return;
+        };
+        let message = match result.and_then(|shot| shot.to_png().map(|png| (shot, png))) {
+            Ok((shot, png)) => ProtocolMessage::Screenshot {
+                width: shot.width,
+                height: shot.height,
+                png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+            },
+            Err(e) => ProtocolMessage::ScreenshotFailed {
+                reason: e.to_string(),
+            },
+        };
+        self.send_message(&message);
+    }
+
+    fn record_continuity(&self, view_tree: &ViewTree) {
+        let (send_started, report) = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(recording) = inner.continuity.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            let dt = recording
+                .last_frame
+                .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+            recording.last_frame = Some(now);
+            let is_baseline = recording.recorder.is_empty();
+            recording.recorder.push(dt, view_tree.painted_regions());
+
+            let report = if recording.stop_requested {
+                inner.continuity.take().map(|rec| rec.recorder.finish())
+            } else {
+                None
+            };
+            (is_baseline, report)
+        };
+
+        if send_started {
+            self.send_message(&ProtocolMessage::ContinuityRecordingStarted);
+        }
+        if let Some(report) = report {
+            self.send_message(&ProtocolMessage::ContinuityReport { report });
+        }
+    }
+
+    fn ack_replayed_input(&self) {
+        let acks: Vec<u64> = {
+            let mut inner = self.inner.borrow_mut();
+            std::mem::take(&mut inner.replayed_acks)
+        };
+        for seq in acks {
+            self.send_message(&ProtocolMessage::InputAck { seq, error: None });
+        }
+    }
+
+    fn handle_commands(&self, renderer: &mut Option<&mut lumina::Renderer>) {
         let cmds: Vec<InspectorCommand> = {
             let mut inner = self.inner.borrow_mut();
             inner.pending_inbound.drain(..).collect()
         };
 
         for cmd in cmds {
-            self.handle_command(cmd, &mut renderer);
+            self.handle_command(cmd, renderer);
         }
     }
 
@@ -471,23 +589,40 @@ impl WasmDevToolsClient {
                     warn!("Resize request rejected: {width}x{height}");
                 }
             }
-            InspectorCommand::InjectInput { seq, .. } => {
-                self.send_message(&ProtocolMessage::InputAck {
-                    seq,
-                    error: Some("Synthetic input replay is not supported on wasm32".into()),
+            InspectorCommand::InjectInput { seq, input } => {
+                self.inner
+                    .borrow_mut()
+                    .pending_input
+                    .push_back((seq, input));
+            }
+            InspectorCommand::CaptureScreenshot => match renderer {
+                Some(r) => r.request_screenshot(),
+                None => self.send_message(&ProtocolMessage::ScreenshotFailed {
+                    reason: "app gave the devtools client no renderer".into(),
+                }),
+            },
+            InspectorCommand::StartContinuityRecording => {
+                self.inner.borrow_mut().continuity = Some(ContinuityRecording {
+                    recorder: ContinuityRecorder::new(),
+                    last_frame: None,
+                    stop_requested: false,
                 });
             }
-            InspectorCommand::CaptureScreenshot => {
-                self.send_message(&ProtocolMessage::ScreenshotFailed {
-                    reason: "Swapchain screenshot readback is not supported over wasm-websocket"
-                        .into(),
-                });
-            }
-            InspectorCommand::StartContinuityRecording
-            | InspectorCommand::StopContinuityRecording => {
-                self.send_message(&ProtocolMessage::ContinuityFailed {
-                    reason: "Continuity recording is not supported over wasm-websocket".into(),
-                });
+            InspectorCommand::StopContinuityRecording => {
+                let was_running = {
+                    let mut inner = self.inner.borrow_mut();
+                    if let Some(recording) = inner.continuity.as_mut() {
+                        recording.stop_requested = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !was_running {
+                    self.send_message(&ProtocolMessage::ContinuityFailed {
+                        reason: "no continuity recording is running".into(),
+                    });
+                }
             }
             InspectorCommand::EnableTracing { .. } | InspectorCommand::DisableTracing => {}
             other if is_inspector_command(&other) => {
@@ -752,5 +887,71 @@ mod tests {
             inner.pending_inbound.front(),
             Some(InspectorCommand::EnableFrameCapture)
         ));
+    }
+
+    #[test]
+    fn drain_input_expands_events_records_acks_and_preserves_inspector_commands() {
+        let client = WasmDevToolsClient::new("ws://127.0.0.1:9229");
+        let click_json =
+            serde_json::to_string(&ProtocolMessage::Command(InspectorCommand::InjectInput {
+                seq: 11,
+                input: SyntheticInput::Click {
+                    x: 10.0,
+                    y: 20.0,
+                    button: 0,
+                },
+            }))
+            .expect("serialize click");
+        let bad_key_json =
+            serde_json::to_string(&ProtocolMessage::Command(InspectorCommand::InjectInput {
+                seq: 12,
+                input: SyntheticInput::KeyPress {
+                    key: "NotARealKey".into(),
+                    modifiers: Vec::new(),
+                },
+            }))
+            .expect("serialize bad key");
+        {
+            let mut inner = client.inner.borrow_mut();
+            assert!(inner.enqueue_inbound_json(&click_json));
+            assert!(
+                inner.enqueue_inbound_json(r#"{"type":"Command","method":"Highlight","id":42}"#)
+            );
+            assert!(inner.enqueue_inbound_json(&bad_key_json));
+        }
+
+        let events = client.drain_input(None);
+        // Click expands into CursorMoved + MouseInput(Pressed) + MouseInput(Released).
+        assert_eq!(events.len(), 3);
+        assert_eq!(client.inner.borrow().replayed_acks, vec![11]);
+
+        let inspector = client.drain_inspector_commands();
+        assert_eq!(inspector.len(), 1);
+        assert!(matches!(
+            inspector[0],
+            InspectorCommand::Highlight { id: 42 }
+        ));
+    }
+
+    #[test]
+    fn continuity_start_and_stop_lifecycle_tracks_frames() {
+        let client = WasmDevToolsClient::new("ws://127.0.0.1:9229");
+        let root = lumina::View::new().style(lumina::Style::new().width(100.0).height(50.0));
+        let mut tree = ViewTree::new(root).expect("view tree");
+        tree.compute_layout(100.0, 50.0).expect("layout");
+
+        client
+            .inner
+            .borrow_mut()
+            .enqueue_inbound_json(r#"{"type":"Command","method":"StartContinuityRecording"}"#);
+        client.tick(&tree, None);
+        assert!(client.inner.borrow().continuity.is_some());
+
+        client
+            .inner
+            .borrow_mut()
+            .enqueue_inbound_json(r#"{"type":"Command","method":"StopContinuityRecording"}"#);
+        client.tick(&tree, None);
+        assert!(client.inner.borrow().continuity.is_none());
     }
 }

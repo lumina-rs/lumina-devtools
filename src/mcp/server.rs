@@ -10,7 +10,8 @@ use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Notify};
 
 use super::app_launcher::AppLauncher;
 use super::screenshot::{self, WindowRegion};
@@ -70,6 +71,21 @@ impl TargetRef<'_> {
 pub struct ConnectParams {
     /// WebSocket URL (default: ws://127.0.0.1:9229).
     pub url: Option<String>,
+}
+
+/// Parameters for the `listen` MCP tool.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListenParams {
+    /// Local TCP port to bind (default: `9229`; pass `0` for an ephemeral port).
+    pub port: Option<u16>,
+    /// Local host interface to bind (default: `"127.0.0.1"`, loopback only).
+    pub host: Option<String>,
+    /// Wait for the first browser WASM app to connect before returning (default: `true`).
+    /// Set `false` to bind immediately and return so you can launch/open the browser next;
+    /// the background listener stays bound and automatically re-attaches across page reloads.
+    pub wait: Option<bool>,
+    /// Seconds to wait when `wait` is `true` (default: `30`).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Parameters for the `launch` MCP tool.
@@ -391,6 +407,8 @@ pub struct LuminaMcpServer {
     ws_client: Arc<Mutex<Option<DevToolsClient>>>,
     launcher: Arc<Mutex<AppLauncher>>,
     ws_url: Arc<Mutex<String>>,
+    listener_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    browser_connected: Arc<Notify>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -407,7 +425,15 @@ impl LuminaMcpServer {
             ws_client: Arc::new(Mutex::new(None)),
             launcher: Arc::new(Mutex::new(AppLauncher::new())),
             ws_url: Arc::new(Mutex::new(DEFAULT_WS_URL.to_string())),
+            listener_task: Arc::new(Mutex::new(None)),
+            browser_connected: Arc::new(Notify::new()),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    async fn stop_listener(&self) {
+        if let Some(handle) = self.listener_task.lock().await.take() {
+            handle.abort();
         }
     }
 
@@ -416,8 +442,33 @@ impl LuminaMcpServer {
     async fn connected_client(
         &self,
     ) -> Result<tokio::sync::MappedMutexGuard<'_, DevToolsClient>, String> {
+        let listening = self.listener_task.lock().await.is_some();
+        if listening {
+            // If the browser tab is still connecting or reloading, wait briefly
+            // for the active listener task to accept the incoming socket.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let notified = self.browser_connected.notified();
+                {
+                    let guard = self.ws_client.lock().await;
+                    if guard.as_ref().is_some_and(|c| !c.is_closed()) {
+                        return tokio::sync::MutexGuard::try_map(guard, |opt| opt.as_mut())
+                            .map_err(|_| "Not connected".to_string());
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    let url = self.ws_url.lock().await.clone();
+                    return Err(format!(
+                        "Listening on {url}, but no browser app is currently connected"
+                    ));
+                }
+                let _ = tokio::time::timeout(remaining, notified).await;
+            }
+        }
+
         let mut guard = self.ws_client.lock().await;
-        if guard.is_none() {
+        if guard.as_ref().is_none_or(DevToolsClient::is_closed) {
             let url = self.ws_url.lock().await.clone();
             let client = DevToolsClient::connect(&url)
                 .await
@@ -1381,6 +1432,7 @@ fn format_tracing_snapshot(messages: &[crate::protocol::ProtocolMessage]) -> Str
 impl LuminaMcpServer {
     #[tool(description = "Connect to a running Lumina app's devtools WebSocket server")]
     async fn connect(&self, Parameters(params): Parameters<ConnectParams>) -> String {
+        self.stop_listener().await;
         let url = params.url.unwrap_or_else(|| DEFAULT_WS_URL.to_string());
         match DevToolsClient::connect(&url).await {
             Ok(client) => {
@@ -1389,6 +1441,94 @@ impl LuminaMcpServer {
                 format!("Connected to {url}")
             }
             Err(e) => format!("Failed to connect to {url}: {e}"),
+        }
+    }
+
+    #[tool(
+        description = "Listen on a local WebSocket port (default 127.0.0.1:9229) for an incoming browser (WASM) Lumina app built with --features devtools. Once connected, all MCP tools (list_elements, click, drag, hover, type_text, press_key, scroll, screenshot, check_continuity, get_frame_stats, set_debug_overlay, batch) drive the browser app directly, and the listener stays bound to re-attach automatically across page reloads."
+    )]
+    async fn listen(&self, Parameters(params): Parameters<ListenParams>) -> String {
+        self.stop_listener().await;
+        {
+            let mut launcher = self.launcher.lock().await;
+            if launcher.is_running() {
+                let _ = launcher.kill().await;
+            }
+        }
+        *self.ws_client.lock().await = None;
+
+        let host = params.host.unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = params.port.unwrap_or(9229);
+        let bind_addr = format!("{host}:{port}");
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(l) => l,
+            Err(e) => return format!("Failed to bind listener on {bind_addr}: {e}"),
+        };
+        let bound_addr = match listener.local_addr() {
+            Ok(addr) => addr.to_string(),
+            Err(_) => bind_addr,
+        };
+        let listen_url = format!("ws://{bound_addr}");
+        *self.ws_url.lock().await = listen_url.clone();
+
+        let ws_client = Arc::clone(&self.ws_client);
+        let browser_connected = Arc::clone(&self.browser_connected);
+        let handle = tokio::spawn(async move {
+            loop {
+                match DevToolsClient::accept(&listener).await {
+                    Ok((client, _peer)) => {
+                        let _ = client
+                            .send_command(crate::protocol::InspectorCommand::RequestSnapshot)
+                            .await;
+                        let closed_signal = client.closed_signal();
+                        let notified = closed_signal.notified();
+                        {
+                            *ws_client.lock().await = Some(client);
+                        }
+                        browser_connected.notify_waiters();
+                        let already_closed = {
+                            let guard = ws_client.lock().await;
+                            guard.as_ref().is_none_or(DevToolsClient::is_closed)
+                        };
+                        if !already_closed {
+                            notified.await;
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        });
+        *self.listener_task.lock().await = Some(handle);
+
+        if !params.wait.unwrap_or(true) {
+            return format!(
+                "Listening on {listen_url} — open or reload your browser WASM app built with --features devtools"
+            );
+        }
+
+        let timeout = Duration::from_secs(params.timeout_secs.unwrap_or(30));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.browser_connected.notified();
+            if self
+                .ws_client
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|c| !c.is_closed())
+            {
+                return format!("Listening on {listen_url} — browser app connected");
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return format!(
+                    "Listening on {listen_url} (timed out after {}s waiting for browser; listener remains active)",
+                    timeout.as_secs()
+                );
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -1412,6 +1552,7 @@ impl LuminaMcpServer {
             None => self.ws_url.lock().await.clone(),
         };
 
+        self.stop_listener().await;
         let mut launcher = self.launcher.lock().await;
         if launcher.is_running() {
             let _ = launcher.kill().await;
@@ -1758,7 +1899,7 @@ impl LuminaMcpServer {
 impl ServerHandler for LuminaMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "MCP server for Lumina UI apps. Tools: launch, connect, list_elements, \
+            "MCP server for Lumina UI apps. Tools: launch, connect, listen, list_elements, \
                  click, drag, hover, type_text, press_key, scroll, resize, screenshot, \
                  wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
                  get_tracing_snapshot, batch.",
@@ -2466,5 +2607,179 @@ mod tests {
         node.text = Some(format!("{}—trailing", "a".repeat(23)));
         let rendered = format_tree(&node, 0);
         assert!(rendered.contains(&format!("\"{}—…\"", "a".repeat(23))));
+    }
+
+    #[tokio::test]
+    async fn listen_accepts_browser_app_drives_input_screenshot_and_reattaches_after_reload() {
+        use base64::Engine;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let server = LuminaMcpServer::new();
+        let listen_msg = server
+            .listen(Parameters(ListenParams {
+                port: Some(0),
+                host: Some("127.0.0.1".into()),
+                wait: Some(false),
+                timeout_secs: None,
+            }))
+            .await;
+        assert!(
+            listen_msg.starts_with("Listening on ws://127.0.0.1:"),
+            "unexpected listen response: {listen_msg}"
+        );
+        let url = server.ws_url.lock().await.clone();
+
+        // Spawn simulated browser tab #1 (connects out to lumina-mcp).
+        let url1 = url.clone();
+        let tab1 = tokio::spawn(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url1)
+                .await
+                .expect("tab1 connect");
+
+            let mut root = WidgetSnapshot::default();
+            root.id = 1;
+            root.type_name = "Button".into();
+            root.display_label = "Submit".into();
+            root.label = Some("Submit".into());
+            root.bounds = [10.0, 20.0, 100.0, 40.0];
+
+            // Minimal valid 1x1 RGBA PNG encoded in base64.
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::write_buffer_with_format(
+                &mut png_bytes,
+                &[255, 0, 0, 255],
+                1,
+                1,
+                image::ColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .expect("encode 1x1 png");
+            let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+
+            let mut saw_click = false;
+            let mut saw_screenshot = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let msg: crate::protocol::ProtocolMessage =
+                    serde_json::from_str(&text).expect("parse command");
+                match msg {
+                    crate::protocol::ProtocolMessage::Command(
+                        crate::protocol::InspectorCommand::RequestSnapshot,
+                    ) => {
+                        let json =
+                            serde_json::to_string(&crate::protocol::ProtocolMessage::Snapshot {
+                                root: root.clone(),
+                            })
+                            .expect("serialize snapshot");
+                        ws.send(Message::Text(json.into()))
+                            .await
+                            .expect("send snap");
+                    }
+                    crate::protocol::ProtocolMessage::Command(
+                        crate::protocol::InspectorCommand::InjectInput { seq, .. },
+                    ) => {
+                        saw_click = true;
+                        let ack =
+                            serde_json::to_string(&crate::protocol::ProtocolMessage::InputAck {
+                                seq,
+                                error: None,
+                            })
+                            .expect("serialize ack");
+                        ws.send(Message::Text(ack.into())).await.expect("send ack");
+                    }
+                    crate::protocol::ProtocolMessage::Command(
+                        crate::protocol::InspectorCommand::CaptureScreenshot,
+                    ) => {
+                        saw_screenshot = true;
+                        let shot =
+                            serde_json::to_string(&crate::protocol::ProtocolMessage::Screenshot {
+                                width: 1,
+                                height: 1,
+                                png_base64: png_b64.clone(),
+                            })
+                            .expect("serialize shot");
+                        ws.send(Message::Text(shot.into()))
+                            .await
+                            .expect("send shot");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ws.close(None).await;
+            (saw_click, saw_screenshot)
+        });
+
+        // Drive tab #1 via MCP tools.
+        let tree_text = server.list_elements().await;
+        assert!(tree_text.contains("Submit"), "tree: {tree_text}");
+
+        let click_text = server
+            .click(Parameters(ClickParams {
+                target: ElementTarget {
+                    label: Some("Submit".into()),
+                    ..Default::default()
+                },
+                button: None,
+            }))
+            .await;
+        assert!(click_text.contains("Clicked"), "click: {click_text}");
+
+        let shot_res = server
+            .screenshot(Parameters(ScreenshotParams {
+                full_screen: Some(false),
+                max_width: Some(0),
+                quality: None,
+                format: Some("png".into()),
+            }))
+            .await
+            .expect("screenshot call");
+        assert_ne!(
+            shot_res.is_error,
+            Some(true),
+            "screenshot error: {shot_res:?}"
+        );
+
+        let (saw_click, saw_screenshot) = tab1.await.expect("tab1 join");
+        assert!(saw_click);
+        assert!(saw_screenshot);
+
+        // Simulated reload: tab #2 connects on the same port and answers RequestSnapshot.
+        let url2 = url.clone();
+        let tab2 = tokio::spawn(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url2)
+                .await
+                .expect("tab2 connect");
+            let mut root = WidgetSnapshot::default();
+            root.id = 2;
+            root.type_name = "Label".into();
+            root.display_label = "Reloaded".into();
+            root.label = Some("Reloaded".into());
+            root.bounds = [0.0, 0.0, 200.0, 40.0];
+
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let Ok(crate::protocol::ProtocolMessage::Command(
+                    crate::protocol::InspectorCommand::RequestSnapshot,
+                )) = serde_json::from_str(&text)
+                {
+                    let json = serde_json::to_string(&crate::protocol::ProtocolMessage::Snapshot {
+                        root: root.clone(),
+                    })
+                    .expect("serialize reloaded snapshot");
+                    ws.send(Message::Text(json.into()))
+                        .await
+                        .expect("send snap");
+                    break;
+                }
+            }
+        });
+
+        let reloaded_text = server.list_elements().await;
+        assert!(
+            reloaded_text.contains("Reloaded"),
+            "reloaded tree: {reloaded_text}"
+        );
+        let _ = tab2.await;
+        server.stop_listener().await;
     }
 }

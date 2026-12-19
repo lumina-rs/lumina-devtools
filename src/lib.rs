@@ -57,7 +57,7 @@
 pub mod protocol;
 pub mod tracing_forwarder;
 
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
 mod input_replay;
 #[cfg(feature = "websocket")]
 pub mod websocket;
@@ -82,7 +82,7 @@ pub use protocol::{
 pub use tracing_forwarder::{TracingFilter, TracingForwarder};
 
 // Re-export the primary WebSocket server API
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
 pub use input_replay::InjectedInput;
 #[cfg(feature = "websocket")]
 pub use websocket::{DevToolsError, DevToolsServer};
