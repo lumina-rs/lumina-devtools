@@ -127,7 +127,7 @@ lumina-devtools (this crate)
 ├── websocket         ── native background-thread WebSocket server (default port 9229)
 ├── wasm_websocket    ── browser reverse-connect WebSocket client (`wasm32`)
 ├── tracing_forwarder ── tracing_subscriber Layer forwarding spans & events
-├── wasm_bridge       ── wasm-bindgen exports for browser extensions (wasm32)
+├── wasm_bridge       ── deprecated wasm-bindgen exports for browser extensions (use `wasm_websocket`)
 └── internal: input_replay (winit/Lumina event expansion) & mcp (`lumina-mcp` binary)
     │
     ▼
@@ -165,7 +165,7 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 | `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
 | `wasm-websocket` | no | Browser reverse-connect WebSocket client (`WasmDevToolsClient`) for `wasm32` apps |
 | `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
-| `wasm-bridge` | no | `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) |
+| `wasm-bridge` | no | *(Deprecated; removal in `0.3.0`)* `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) — use `wasm-websocket` instead |
 | `mcp` | no | `lumina-mcp` binary: MCP server for AI agents |
 
 ## Installing & Building

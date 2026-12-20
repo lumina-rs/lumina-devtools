@@ -31,7 +31,7 @@ lumina-devtools (this crate)
 ├── protocol    ── WidgetSnapshot, InspectorCommand, ProtocolMessage
 ├── websocket      ── WebSocket server on background thread (feature: websocket, default)
 ├── wasm_websocket ── browser reverse-connect WebSocket client (feature: wasm-websocket, off by default)
-└── wasm_bridge    ── wasm-bindgen exports for JS (feature: wasm-bridge, off by default)
+└── wasm_bridge    ── deprecated wasm-bindgen exports (feature: wasm-bridge, off by default; use `wasm_websocket`)
     │
     ▼
 lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorCommand)
@@ -44,7 +44,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorComman
 - **`input_replay`** — Expands `SyntheticInput` (window-content coordinates) into winit `WindowEvent`s for pointer/wheel input and Lumina `TextInputEvent`s for keys (winit key events cannot be constructed outside winit).
 - **`mcp`** — The `lumina-mcp` binary. Drives the app purely over the protocol: no OS-level input automation, no window positions. Supports dialing desktop apps (`connect`/`launch`) and binding a local WebSocket listener (`listen`, default `127.0.0.1:9229`, auto-reattaching across browser reloads) so browser (`wasm32`) apps can reverse-connect directly without `lumina-builder`. Window screenshots come from the app's own swapchain readback (`Renderer::request_screenshot`, async on `wasm32`); full-screen screenshots ask the XDG portal first, then `spectacle`, `gnome-screenshot`, `grim`, `import`. This is what keeps it working on Wayland and in browsers, where window positions do not exist and XTest injection is compositor-dependent.
 - **`wasm_websocket`** — Reverse-connect `web_sys::WebSocket` client (`WasmDevToolsClient`) with capped exponential backoff, `?devtools=<port|url|off>` URL resolution, synthetic input replay (`drain_input`), continuity recording, and async swapchain screenshots, allowing browser-hosted Lumina apps to connect out to Lumina Builder's **Listen for Browser** mode or `lumina-mcp`'s `listen` tool over the same JSON protocol.
-- **`wasm_bridge`** — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions inspecting canvas-rendered Lumina apps. Only compiled on `wasm32` targets.
+- **`wasm_bridge`** *(deprecated, scheduled for removal in `0.3.0`)* — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions; superseded by `wasm_websocket`. Only compiled on `wasm32` targets.
 
 ### Key Types
 

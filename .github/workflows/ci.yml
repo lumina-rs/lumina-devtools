@@ -93,22 +93,23 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
-  # wasm-bridge is wasm32-only and reaches wasm-bindgen and js-sys, which no
-  # native build compiles. Its own job because it needs a target, not a feature.
+  # wasm-websocket and wasm-bridge target wasm32 and reach wasm-bindgen /
+  # web-sys / js-sys, which no native build compiles. Own job because it needs
+  # a target, not a feature.
   wasm:
-    name: wasm-bridge
+    name: wasm32
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm-bridge
-        env:
-          RUSTFLAGS: "-D warnings"
+      - run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features wasm-websocket,debug-overlay -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features wasm-bridge -- -D warnings
 
   # This crate carries its own lockfile over rmcp, tokio, tungstenite, image
   # and ashpd, and until now nothing audited any of it.

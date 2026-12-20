@@ -42,7 +42,7 @@
 │                                                             │
 │  mcp ─────────────── lumina-mcp stdio server & app launcher │
 │                                                             │
-│  wasm_bridge ─────── wasm-bindgen exports (wasm32 only)     │
+│  wasm_bridge ─────── deprecated wasm-bindgen exports        │
 └────────────────────────────┬────────────────────────────────┘
                              │ uses
 ┌────────────────────────────┴────────────────────────────────┐
@@ -118,9 +118,9 @@ Browser reverse-connect WebSocket client (feature: `wasm-websocket`, off by defa
 - Resolves its target from `?devtools=<port|url|off>` → `AppBuilder::devtools_url` → `ws://127.0.0.1:<port|9229>`
 - Retries with capped exponential backoff (1s → 5s), invokes the app's wake hook on open/message/close, and mirrors `DevToolsServer`'s full frame-loop surface (`drain_input`, `drain_inspector_commands`, `send_node_style`, `broadcast_selection`, continuity recording, async swapchain PNG screenshots, and `tick`) so `lumina-ui` drives both desktop and browser devtools — including `lumina-mcp`'s `listen` tool — through the same path
 
-### `wasm_bridge`
+### `wasm_bridge` *(deprecated)*
 
-WASM/JS bridge adapter (feature: `wasm-bridge`, off by default).
+WASM/JS bridge adapter (feature: `wasm-bridge`, off by default, deprecated in favor of `wasm_websocket` and scheduled for removal in `0.3.0`).
 
 - `#[wasm_bindgen]` exports for reading the widget tree and sending commands from browser DevTools extensions
 - Only compiled on `wasm32` targets

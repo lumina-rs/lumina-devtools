@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Deprecated
+- `wasm-bridge` feature and `wasm_bridge` module: superseded by `wasm-websocket` (`WasmDevToolsClient`), which provides full protocol parity for browser apps without a custom DevTools extension; scheduled for removal in `0.3.0`.
+
 ## [0.2.0] - 2026-12-19
 
 ### Changed

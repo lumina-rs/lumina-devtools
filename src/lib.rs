@@ -16,7 +16,7 @@
 //! ├── protocol       ── JSON message format
 //! ├── websocket      ── native WebSocket server adapter (`DevToolsServer`)
 //! ├── wasm_websocket ── browser reverse-connect WS client (`WasmDevToolsClient`)
-//! └── wasm_bridge    ── WASM/JS bridge adapter
+//! └── wasm_bridge    ── deprecated WASM/JS bridge adapter (use `wasm_websocket`)
 //!     │
 //!     ▼
 //! lumina core (Inspector, ViewTree, InspectorData)
@@ -63,6 +63,10 @@ mod input_replay;
 pub mod websocket;
 
 #[cfg(feature = "wasm-bridge")]
+#[deprecated(
+    since = "0.2.1",
+    note = "superseded by `wasm_websocket` (`WasmDevToolsClient`); scheduled for removal in 0.3.0"
+)]
 pub mod wasm_bridge;
 
 #[cfg(feature = "wasm-websocket")]

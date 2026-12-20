@@ -1,5 +1,10 @@
 //! WASM/JavaScript bridge for the inspector protocol.
 //!
+//! **Deprecated:** Superseded by `wasm_websocket` (`WasmDevToolsClient`), which
+//! gives browser-hosted Lumina apps full protocol parity with desktop tools (Lumina Builder's **Listen for Browser**
+//! mode and `lumina-mcp`'s `listen` tool) without requiring a browser
+//! extension. Scheduled for removal in `0.3.0`.
+//!
 //! Exposes the inspector API to JavaScript via `wasm-bindgen`, allowing
 //! browser extensions to inspect Lumina UIs running as WASM modules.
 //!
