@@ -22,7 +22,7 @@ For custom `lumina` apps integrating `lumina-devtools` directly:
 
 ```toml
 [dependencies]
-lumina-devtools = "0.1"
+lumina-devtools = "0.2"
 ```
 
 ```rust
