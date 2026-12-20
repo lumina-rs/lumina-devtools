@@ -70,6 +70,7 @@ jobs:
         features:
           - ""
           - "websocket"
+          - "websocket,gpu-profiler"
           - "mcp"
           - "websocket,mcp,debug-overlay"
     steps:

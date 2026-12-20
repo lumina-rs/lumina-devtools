@@ -100,11 +100,12 @@ pub struct LaunchParams {
     pub bin: Option<String>,
     /// Seconds to wait for devtools (default: 30).
     pub timeout_secs: Option<u64>,
-    /// Cargo features to enable (e.g., "devtools" or "devtools-server").
+    /// Cargo features to enable (e.g., "devtools", "example-scenes,devtools", or "devtools,profiler").
     pub features: Option<String>,
     /// Project directory override. Useful when targeting a different project
-    /// (lumina vs lumina-ui vs lumina-builder) or a git worktree. If omitted,
-    /// uses LUMINA_PROJECT_DIR or the default.
+    /// (e.g., lumina-ui, lumina-builder, or a git worktree) that hosts
+    /// `DevToolsServer` under `devtools` (raw `lumina` examples do not). If
+    /// omitted, uses `LUMINA_PROJECT_DIR` or defaults to `../lumina-ui`.
     pub project_dir: Option<String>,
     /// DevTools WebSocket port override (propagated via `LUMINA_DEVTOOLS_PORT`).
     /// When omitted, connects on the active URL (default `ws://127.0.0.1:9229`).
@@ -1533,7 +1534,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Launch a Lumina app and connect to its devtools server. Specify `example` to run a cargo example, `bin` to run a binary target, or neither to run the crate's default binary. Set `project_dir` to target a different crate (e.g. lumina-builder)."
+        description = "Launch a Lumina app that hosts DevToolsServer (e.g., a lumina-ui example or lumina-builder; raw lumina examples do not) and connect to its devtools server. Specify `example` to run a cargo example, `bin` to run a binary target, or neither to run the crate's default binary. Set `project_dir` to target a different crate (defaults to LUMINA_PROJECT_DIR or ../lumina-ui)."
     )]
     async fn launch(&self, Parameters(params): Parameters<LaunchParams>) -> String {
         if params.example.is_some() && params.bin.is_some() {

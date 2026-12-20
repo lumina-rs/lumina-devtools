@@ -49,12 +49,16 @@ impl Default for AppLauncher {
 impl AppLauncher {
     /// Creates a new launcher.
     ///
-    /// The lumina project directory is resolved from `LUMINA_PROJECT_DIR`
-    /// env var, or defaults to `../lumina` relative to the current directory.
+    /// The project directory is resolved from `LUMINA_PROJECT_DIR`,
+    /// or defaults to `../lumina-ui` relative to the current directory.
+    ///
+    /// Note: target crates must host `DevToolsServer` under their `devtools`
+    /// feature (for example `lumina-ui` apps/examples or `lumina-builder`).
+    /// Raw `lumina` examples on `AppLoop` do not run a devtools server.
     pub fn new() -> Self {
         let project_dir = std::env::var("LUMINA_PROJECT_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("../lumina"));
+            .unwrap_or_else(|_| PathBuf::from("../lumina-ui"));
 
         Self {
             child: None,

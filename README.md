@@ -163,6 +163,7 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
+| `gpu-profiler` | yes | Forwards per-pass GPU timestamp timings (`lumina-engine/gpu-profiler`) into `WireFrameCapture`; disable via `default-features = false` when profiling is not needed (scheduled to move off `default` in `0.3.0`) |
 | `wasm-websocket` | no | Browser reverse-connect WebSocket client (`WasmDevToolsClient`) for `wasm32` apps |
 | `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
 | `wasm-bridge` | no | *(Deprecated; removal in `0.3.0`)* `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) — use `wasm-websocket` instead |

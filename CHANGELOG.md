@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in `gpu-profiler` Cargo feature (`lumina/gpu-profiler`, included in `default` during `0.2.x` for compatibility) gating `FrameCapture::gpu_timing` / `CapturePhase::gpu_us` wire forwarding so consumers depending on `lumina-devtools` with `default-features = false` (such as `lumina-ui` without `profiler` and `lumina-builder` release builds) no longer pull `wgpu-profiler` or execute GPU timestamp queries every frame.
+
+### Changed
+- Changed `lumina-mcp`'s `AppLauncher` fallback `project_dir` (when `LUMINA_PROJECT_DIR` is unset) from `../lumina` to `../lumina-ui`, and updated the `launch` tool schema to remove misleading `"devtools-server"` / raw `lumina` example hints.
+
 ### Deprecated
 - `wasm-bridge` feature and `wasm_bridge` module: superseded by `wasm-websocket` (`WasmDevToolsClient`), which provides full protocol parity for browser apps without a custom DevTools extension; scheduled for removal in `0.3.0`.
 

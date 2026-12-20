@@ -35,8 +35,9 @@ pub struct WireFrameCapture {
     pub render_target_count: u32,
     /// GPU timing from the previous frame (one frame delayed to avoid stalls).
     ///
-    /// Present when the `gpu-profiler` feature is enabled on lumina and the
-    /// device supports `TIMESTAMP_QUERY`. `None` on first frame or when unavailable.
+    /// Present when the `gpu-profiler` feature is enabled on both `lumina-devtools`
+    /// and `lumina-engine` and the device supports `TIMESTAMP_QUERY`. `None` on first
+    /// frame or when unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timing: Option<WireGpuFrameTiming>,
     /// CPU frame wall time, phase spans, damage tracking, buffer upload, and
@@ -695,17 +696,20 @@ impl From<&lumina::FrameProfile> for WireFrameProfile {
 
 impl From<lumina::FrameCapture> for WireFrameCapture {
     fn from(fc: lumina::FrameCapture) -> Self {
+        #[cfg(feature = "gpu-profiler")]
         let gpu_timing = fc.gpu_timing.map(|t| WireGpuFrameTiming {
             passes: t
                 .passes
                 .into_iter()
                 .map(|p| WireGpuPassTiming {
-                    label: p.label.to_string(),
+                    label: p.label,
                     gpu_us: p.gpu_us,
                 })
                 .collect(),
             gpu_total_us: t.gpu_total_us,
         });
+        #[cfg(not(feature = "gpu-profiler"))]
+        let gpu_timing = None;
 
         Self {
             frame_number: fc.frame_number,
@@ -721,12 +725,17 @@ impl From<lumina::FrameCapture> for WireFrameCapture {
 
 impl From<lumina::CapturePhase> for WireCapturePhase {
     fn from(cp: lumina::CapturePhase) -> Self {
+        #[cfg(feature = "gpu-profiler")]
+        let gpu_us = cp.gpu_us;
+        #[cfg(not(feature = "gpu-profiler"))]
+        let gpu_us = None;
+
         Self {
             name: cp.name,
             draw_calls: cp.draw_calls,
             instances: cp.instances,
             render_target_size: cp.render_target_size,
-            gpu_us: cp.gpu_us,
+            gpu_us,
         }
     }
 }
@@ -1389,5 +1398,43 @@ mod tests {
             back,
             ProtocolMessage::SelectionChanged { id: None }
         ));
+    }
+
+    #[test]
+    fn frame_capture_conversion_respects_gpu_profiler_feature() {
+        let mut tracker = lumina::FrameCaptureTracker::new(12);
+        tracker.record_phase("shape_pass", 3, 42, (1280, 800));
+        tracker.add_quads(42);
+
+        #[cfg(feature = "gpu-profiler")]
+        {
+            let mut pass = lumina::GpuPassTiming::default();
+            pass.label = "shape_pass".into();
+            pass.gpu_us = 320.5;
+            let mut timing = lumina::GpuFrameTiming::default();
+            timing.passes = vec![pass];
+            timing.gpu_total_us = 320.5;
+            tracker.set_gpu_timing(timing);
+        }
+
+        let wire = WireFrameCapture::from(tracker.finish());
+        assert_eq!(wire.frame_number, 12);
+        assert_eq!(wire.quad_count, 42);
+        assert_eq!(wire.phases.len(), 1);
+        assert_eq!(wire.phases[0].name, "shape_pass");
+
+        #[cfg(feature = "gpu-profiler")]
+        {
+            let gpu = wire.gpu_timing.as_ref().expect("gpu_timing populated");
+            assert!((gpu.gpu_total_us - 320.5).abs() < f64::EPSILON);
+            assert_eq!(gpu.passes.len(), 1);
+            assert_eq!(gpu.passes[0].label, "shape_pass");
+            assert!((gpu.passes[0].gpu_us - 320.5).abs() < f64::EPSILON);
+        }
+        #[cfg(not(feature = "gpu-profiler"))]
+        {
+            assert!(wire.gpu_timing.is_none());
+            assert!(wire.phases[0].gpu_us.is_none());
+        }
     }
 }
