@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-20
+
 ### Added
 - Opt-in `gpu-profiler` Cargo feature (`lumina/gpu-profiler`, included in `default` during `0.2.x` for compatibility) gating `FrameCapture::gpu_timing` / `CapturePhase::gpu_us` wire forwarding so consumers depending on `lumina-devtools` with `default-features = false` (such as `lumina-ui` without `profiler` and `lumina-builder` release builds) no longer pull `wgpu-profiler` or execute GPU timestamp queries every frame.
 
