@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Protocol & input-replay `proptest` suites (`tests/proptest_protocol.rs`, `input_replay::tests::proptests`):** round-trip generated `ProtocolMessage` / `InspectorCommand` / `SyntheticInput` variants through JSON, fuzz malformed/truncated JSON and extreme numeric wire payloads, and verify `input_replay::expand` never panics on non-finite or out-of-range coordinates (configurable via `PROPTEST_CASES`).
+
+### Fixed
+- **`input_replay::expand` non-finite coordinate guard:** explicitly rejects non-finite (`NaN`/`Inf`) coordinates and scale factors instead of forwarding non-finite positions into synthetic `winit` pointer/scroll events.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added

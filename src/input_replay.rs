@@ -33,19 +33,24 @@ pub enum InjectedInput {
 /// `scale_factor` converts the logical positions on the wire into the
 /// physical pixels winit events carry.
 pub fn expand(input: &SyntheticInput, scale_factor: f64) -> Result<Vec<InjectedInput>, String> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err(format!(
+            "invalid scale_factor {scale_factor}: must be finite and positive"
+        ));
+    }
     let mut out = Vec::new();
     match input {
-        SyntheticInput::PointerMove { x, y } => out.push(cursor_moved(*x, *y, scale_factor)),
+        SyntheticInput::PointerMove { x, y } => out.push(cursor_moved(*x, *y, scale_factor)?),
         SyntheticInput::PointerDown { x, y, button } => {
-            out.push(cursor_moved(*x, *y, scale_factor));
+            out.push(cursor_moved(*x, *y, scale_factor)?);
             out.push(mouse_input(*button, ElementState::Pressed));
         }
         SyntheticInput::PointerUp { x, y, button } => {
-            out.push(cursor_moved(*x, *y, scale_factor));
+            out.push(cursor_moved(*x, *y, scale_factor)?);
             out.push(mouse_input(*button, ElementState::Released));
         }
         SyntheticInput::Click { x, y, button } => {
-            out.push(cursor_moved(*x, *y, scale_factor));
+            out.push(cursor_moved(*x, *y, scale_factor)?);
             out.push(mouse_input(*button, ElementState::Pressed));
             out.push(mouse_input(*button, ElementState::Released));
         }
@@ -55,8 +60,11 @@ pub fn expand(input: &SyntheticInput, scale_factor: f64) -> Result<Vec<InjectedI
             lines_x,
             lines_y,
         } => {
+            if !lines_x.is_finite() || !lines_y.is_finite() {
+                return Err(format!("non-finite scroll deltas ({lines_x}, {lines_y})"));
+            }
             if let (Some(x), Some(y)) = (x, y) {
-                out.push(cursor_moved(*x, *y, scale_factor));
+                out.push(cursor_moved(*x, *y, scale_factor)?);
             }
             out.push(InjectedInput::Window(WindowEvent::MouseWheel {
                 device_id: DeviceId::dummy(),
@@ -70,11 +78,21 @@ pub fn expand(input: &SyntheticInput, scale_factor: f64) -> Result<Vec<InjectedI
     Ok(out)
 }
 
-fn cursor_moved(x: f32, y: f32, scale_factor: f64) -> InjectedInput {
-    InjectedInput::Window(WindowEvent::CursorMoved {
+fn cursor_moved(x: f32, y: f32, scale_factor: f64) -> Result<InjectedInput, String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("non-finite pointer coordinates ({x}, {y})"));
+    }
+    let px = f64::from(x) * scale_factor;
+    let py = f64::from(y) * scale_factor;
+    if !px.is_finite() || !py.is_finite() {
+        return Err(format!(
+            "scaled pointer coordinates overflowed to non-finite ({px}, {py})"
+        ));
+    }
+    Ok(InjectedInput::Window(WindowEvent::CursorMoved {
         device_id: DeviceId::dummy(),
-        position: PhysicalPosition::new(f64::from(x) * scale_factor, f64::from(y) * scale_factor),
-    })
+        position: PhysicalPosition::new(px, py),
+    }))
 }
 
 fn mouse_input(button: u8, state: ElementState) -> InjectedInput {
@@ -582,5 +600,37 @@ mod tests {
         assert_eq!(parse_key("ctrl"), None);
         assert_eq!(parse_key(""), None);
         assert_eq!(parse_key("ab"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn expand_rejects_non_finite_coords_and_never_panics(
+                x in prop_oneof![any::<f32>(), Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY), Just(f32::MAX)],
+                y in prop_oneof![any::<f32>(), Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY), Just(f32::MIN)],
+                scale in prop_oneof![0.25f64..8.0, Just(0.0), Just(-1.0), Just(f64::NAN), Just(f64::INFINITY)],
+                button in any::<u8>(),
+            ) {
+                let click = SyntheticInput::Click { x, y, button };
+                let res = expand(&click, scale);
+                if !x.is_finite() || !y.is_finite() || !scale.is_finite() || scale <= 0.0 {
+                    prop_assert!(res.is_err(), "expected non-finite input ({x}, {y}, scale={scale}) to return Err");
+                }
+                let scroll = SyntheticInput::Scroll {
+                    x: Some(x),
+                    y: Some(y),
+                    lines_x: x,
+                    lines_y: y,
+                };
+                let sres = expand(&scroll, scale);
+                if !x.is_finite() || !y.is_finite() || !scale.is_finite() || scale <= 0.0 {
+                    prop_assert!(sres.is_err());
+                }
+            }
+        }
     }
 }

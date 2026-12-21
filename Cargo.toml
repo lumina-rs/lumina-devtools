@@ -83,6 +83,9 @@ nix = { version = "0.30", default-features = false, features = ["signal"], optio
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["tokio"], optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = "1.11"
+
 [features]
 default = ["websocket", "gpu-profiler"]
 websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite"]
