@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-21
+
 ### Added
 - **Protocol fuzz target & stable corpus replay (`fuzz/fuzz_targets/fuzz_protocol_decode.rs`, `tests/fuzz_corpus_replay.rs`, `.github/workflows/fuzz.yml`):** isolated `cargo-fuzz` target (excluded from crates.io tarballs) exercising raw WebSocket frame decoding and `input_replay::expand`, checked-in seed corpus replayed on stable CI, and nightly ASan fuzz workflow.
 - **Protocol & input-replay `proptest` suites (`tests/proptest_protocol.rs`, `input_replay::tests::proptests`):** round-trip generated `ProtocolMessage` / `InspectorCommand` / `SyntheticInput` variants through JSON, fuzz malformed/truncated JSON and extreme numeric wire payloads, and verify `input_replay::expand` never panics on non-finite or out-of-range coordinates (configurable via `PROPTEST_CASES`).
