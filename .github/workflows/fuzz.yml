@@ -1,0 +1,50 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Seconds per fuzz target"
+        required: false
+        default: "120"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_protocol_decode
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run libFuzzer with AddressSanitizer
+        run: |
+          MAX_TIME="${{ github.event.inputs.max_total_time || '120' }}"
+          cargo fuzz run --sanitizer=address "${{ matrix.target }}" -- -max_total_time="$MAX_TIME" -rss_limit_mb=4096
+      - name: Upload minimized crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

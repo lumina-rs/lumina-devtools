@@ -18,6 +18,7 @@ exclude = [
     "clippy.toml",
     "deny.toml",
     "docs/",
+    "fuzz/",
 ]
 
 [lib]

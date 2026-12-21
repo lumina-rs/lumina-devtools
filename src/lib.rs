@@ -93,3 +93,19 @@ pub use websocket::{DevToolsError, DevToolsServer};
 
 #[cfg(feature = "wasm-websocket")]
 pub use wasm_websocket::WasmDevToolsClient;
+
+/// Fuzzing & regression-corpus entry point exercising WebSocket frame decoding
+/// (`ProtocolMessage` and `InspectorCommand`) plus `input_replay::expand`.
+#[doc(hidden)]
+pub fn fuzz_decode_frame(data: &[u8]) {
+    if let Ok(msg) = serde_json::from_slice::<ProtocolMessage>(data) {
+        let _ = serde_json::to_vec(&msg);
+    }
+    if let Ok(cmd) = serde_json::from_slice::<InspectorCommand>(data) {
+        let _ = serde_json::to_vec(&cmd);
+        #[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+        if let InspectorCommand::InjectInput { ref input, .. } = cmd {
+            let _ = input_replay::expand(input, 2.0);
+        }
+    }
+}

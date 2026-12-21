@@ -1,0 +1,21 @@
+[package]
+name = "lumina-devtools-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lumina-devtools = { path = "..", default-features = false, features = ["websocket"] }
+
+[[bin]]
+name = "fuzz_protocol_decode"
+path = "fuzz_targets/fuzz_protocol_decode.rs"
+test = false
+doc = false
+bench = false
