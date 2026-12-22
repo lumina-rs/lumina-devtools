@@ -22,30 +22,36 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Back-to-back pushes cancel the run they superseded so stacked runs don't
+# waste runner time testing superseded commits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: Build & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Formatting first: it builds nothing and needs no system packages, so
+      # a misformatted push fails in seconds.
+      - run: cargo fmt --check
       # gtk3/libxdo: --all-features reaches lumina's tray-icon and muda.
       # wayland/xkbcommon: winit, which the websocket feature replays input
       # through so it takes the app's real input path.
       - run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxdo-dev libwayland-dev libxkbcommon-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       # cache-on-failure: the save step is skipped by default when a job fails,
       # so a run that builds from cold and then trips clippy throws the whole
       # build away and the next push starts cold again.
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      # Formatting first: it builds nothing, so a misformatted push fails in
-      # seconds.
-      - run: cargo fmt --check
       # Clippy before the test build: a lint failure then costs the cheap
       # metadata pass instead of a full compile.
       #
@@ -61,18 +67,14 @@ jobs:
   # point of the crate; `websocket` alone is the only combination lumina-ui
   # happens to exercise, and it is here so a break shows up in this repo rather
   # than as a mystery failure in lumina-ui's matrix.
+  #
+  # Kept in one job so the five small `cargo check` passes share one `apt-get`
+  # and one `target/` cache instead of installing GTK five times in parallel.
   features:
     name: Feature sets
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        features:
-          - ""
-          - "websocket"
-          - "websocket,gpu-profiler"
-          - "mcp"
-          - "websocket,mcp,debug-overlay"
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v5
       - run: |
@@ -84,15 +86,17 @@ jobs:
           cache-on-failure: true
       # Warnings are errors: in a lean feature set, a dead-code warning is the
       # early signal that something drifted behind the wrong gate.
-      - run: cargo check --no-default-features --features "${{ matrix.features }}"
-        env:
-          RUSTFLAGS: "-D warnings"
+      - name: Check feature combinations
+        run: |
+          for features in "" "websocket" "websocket,gpu-profiler" "mcp" "websocket,mcp,debug-overlay"; do
+            echo "::group::cargo check --no-default-features --features \"$features\""
+            cargo check --no-default-features --features "$features"
+            echo "::endgroup::"
+          done
       # The binary is gated on `mcp` and so is skipped by every other set here;
       # `cargo check` alone would never build it.
-      - run: cargo check --no-default-features --features mcp --bin lumina-mcp
-        if: contains(matrix.features, 'mcp')
-        env:
-          RUSTFLAGS: "-D warnings"
+      - name: Check lumina-mcp binary
+        run: cargo check --no-default-features --features mcp --bin lumina-mcp
 
   # wasm-websocket targets wasm32 and reaches wasm-bindgen / web-sys / js-sys,
   # which no native build compiles. Own job because it needs a target, not a
@@ -118,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      # Prebuilt binaries. `cargo install` builds both from source whenever the
+      # Prebuilt binaries. `cargo install` builds both tools from source whenever the
       # rust-cache misses, and they then ride along in every cache entry.
       - uses: taiki-e/install-action@v2
         with:
