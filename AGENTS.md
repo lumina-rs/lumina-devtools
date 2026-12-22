@@ -4,7 +4,7 @@ This file provides guidance to coding agents working with code in this repositor
 
 ## Project Overview
 
-`lumina-devtools` is a transport layer that exposes Lumina's in-process inspector API to external tools over WebSocket or WASM bridge. It does not reimplement inspection — it bridges the data that `lumina` core already provides (`Inspector`, `InspectorData`, `ViewTree` query APIs) to frontends like Lumina Builder, browser DevTools extensions, or CLI debuggers.
+`lumina-devtools` is a transport layer that exposes Lumina's in-process inspector API to external tools over WebSocket (native server or browser WASM reverse-connect). It does not reimplement inspection — it bridges the data that `lumina` core already provides (`Inspector`, `InspectorData`, `ViewTree` query APIs) to frontends like Lumina Builder, `lumina-mcp`, or CLI debuggers.
 
 ## Build & Run
 
@@ -14,7 +14,6 @@ cargo test                           # run tests
 cargo clippy                         # lint
 cargo fmt --check                    # check formatting
 cargo check --no-default-features --features wasm-websocket,debug-overlay --target wasm32-unknown-unknown  # WASM reverse-WS client
-cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown   # WASM bridge
 ```
 
 **Requires sibling checkout** of `lumina` at `../lumina` (path dependency in Cargo.toml).
@@ -24,14 +23,13 @@ Rust edition 2024, minimum toolchain version 1.94.
 ## Architecture
 
 ```
-Frontends (Lumina Builder, browser extension, CLI)
+Frontends (Lumina Builder, lumina-mcp, CLI)
     │
     ▼
 lumina-devtools (this crate)
-├── protocol    ── WidgetSnapshot, InspectorCommand, ProtocolMessage
+├── protocol       ── WidgetSnapshot, InspectorCommand, ProtocolMessage
 ├── websocket      ── WebSocket server on background thread (feature: websocket, default)
-├── wasm_websocket ── browser reverse-connect WebSocket client (feature: wasm-websocket, off by default)
-└── wasm_bridge    ── deprecated wasm-bindgen exports (feature: wasm-bridge, off by default; use `wasm_websocket`)
+└── wasm_websocket ── browser reverse-connect WebSocket client (feature: wasm-websocket, off by default)
     │
     ▼
 lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorCommand)
@@ -44,7 +42,6 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorComman
 - **`input_replay`** — Expands `SyntheticInput` (window-content coordinates) into winit `WindowEvent`s for pointer/wheel input and Lumina `TextInputEvent`s for keys (winit key events cannot be constructed outside winit).
 - **`mcp`** — The `lumina-mcp` binary. Drives the app purely over the protocol: no OS-level input automation, no window positions. Supports dialing desktop apps (`connect`/`launch`) and binding a local WebSocket listener (`listen`, default `127.0.0.1:9229`, auto-reattaching across browser reloads) so browser (`wasm32`) apps can reverse-connect directly without `lumina-builder`. Window screenshots come from the app's own swapchain readback (`Renderer::request_screenshot`, async on `wasm32`); full-screen screenshots ask the XDG portal first, then `spectacle`, `gnome-screenshot`, `grim`, `import`. This is what keeps it working on Wayland and in browsers, where window positions do not exist and XTest injection is compositor-dependent.
 - **`wasm_websocket`** — Reverse-connect `web_sys::WebSocket` client (`WasmDevToolsClient`) with capped exponential backoff, `?devtools=<port|url|off>` URL resolution, synthetic input replay (`drain_input`), continuity recording, and async swapchain screenshots, allowing browser-hosted Lumina apps to connect out to Lumina Builder's **Listen for Browser** mode or `lumina-mcp`'s `listen` tool over the same JSON protocol.
-- **`wasm_bridge`** *(deprecated, scheduled for removal in `0.3.0`)* — Exposes inspector API to JavaScript via `wasm-bindgen` for browser DevTools extensions; superseded by `wasm_websocket`. Only compiled on `wasm32` targets.
 
 ### Key Types
 
@@ -66,7 +63,7 @@ lumina core (Inspector, ViewTree, InspectorData, WidgetSnapshot, InspectorComman
 - `tungstenite` — WebSocket implementation (feature-gated on `websocket`)
 - `winit` — constructing replayed pointer events (feature-gated on `websocket`)
 - `ashpd` — XDG desktop portal client for full-screen capture on Linux (feature-gated on `mcp`)
-- `wasm-bindgen` — JS interop (feature-gated on `wasm-bridge`, wasm32 only)
+- `wasm-bindgen` — JS interop (feature-gated on `wasm-websocket`, wasm32 only)
 - `log` — logging
 
 ## Design Constraints

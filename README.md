@@ -2,17 +2,16 @@
 
 Remote inspection, profiling, and automation transport for [Lumina](https://github.com/lumina-rs/lumina) UIs.
 
-Lumina DevTools bridges Lumina's in-process inspector, profiler, and tracing primitives to external tools over WebSocket or WASM. Connect from Lumina Builder, an AI agent via `lumina-mcp`, a browser DevTools extension, or any WebSocket client to inspect live widget trees, highlight elements bidirectionally, capture frame telemetry, and drive the UI without OS input automation.
+Lumina DevTools bridges Lumina's in-process inspector, profiler, and tracing primitives to external tools over WebSocket (native server or browser WASM reverse-connect). Connect from Lumina Builder, an AI agent via `lumina-mcp`, or any WebSocket client to inspect live widget trees, highlight elements bidirectionally, capture frame telemetry, and drive the UI without OS input automation.
 
 ## What it does
 
 - **Live widget tree inspection** — streams full `WidgetSnapshot` trees (bounds, padding, margin, accessibility attributes, and focus) after every rendered frame while a client is connected, and builds no snapshots when nobody is connected
 - **Bidirectional highlight & selection** — accepts remote `Highlight`, `Select`, and `ClearSelection` commands and broadcasts `SelectionChanged` back to tools when the user picks elements in the running app
-- **Frame profiling & GPU debug overlays** — streams compositor `FrameCapture` + CPU/damage/text-cache `WireFrameProfile` telemetry (`get_frame_stats`) and switches GPU debug overlay modes (`debug-overlay` feature)
+- **Frame profiling & GPU debug overlays** — streams compositor `FrameCapture` + CPU/damage/text-cache `WireFrameProfile` telemetry (`get_frame_stats`, plus per-pass GPU timestamps with the opt-in `gpu-profiler` feature) and switches GPU debug overlay modes (`debug-overlay` feature)
 - **Structured tracing forwarding** — forwards `tracing` spans and events (`TracingForwarder`) to connected tools
 - **Protocol-driven input, screenshots, and motion continuity** — replays pointer/wheel/keyboard input in window-content coordinates, reads back swapchain PNG screenshots, and checks motion continuity across interactions
 - **Browser WASM reverse-connect (`wasm-websocket`)** — `WasmDevToolsClient` dials out from browser-hosted Lumina apps to a listening desktop tool (such as Lumina Builder's **Listen for Browser** mode) with automatic reconnect backoff and `?devtools=<port|url|off>` overrides
-- **WASM bridge** — exports the inspector protocol to JavaScript via `wasm-bindgen` for browser DevTools extensions
 
 ## Quick Start
 
@@ -119,7 +118,7 @@ and verify with `screenshot`, `check_continuity`, and `get_frame_stats`.
 ## Architecture
 
 ```
-Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
+Frontends (Lumina Builder, lumina-mcp, CLI)
     │
     ▼
 lumina-devtools (this crate)
@@ -127,7 +126,6 @@ lumina-devtools (this crate)
 ├── websocket         ── native background-thread WebSocket server (default port 9229)
 ├── wasm_websocket    ── browser reverse-connect WebSocket client (`wasm32`)
 ├── tracing_forwarder ── tracing_subscriber Layer forwarding spans & events
-├── wasm_bridge       ── deprecated wasm-bindgen exports for browser extensions (use `wasm_websocket`)
 └── internal: input_replay (winit/Lumina event expansion) & mcp (`lumina-mcp` binary)
     │
     ▼
@@ -163,10 +161,9 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
-| `gpu-profiler` | yes | Forwards per-pass GPU timestamp timings (`lumina-engine/gpu-profiler`) into `WireFrameCapture`; disable via `default-features = false` when profiling is not needed (scheduled to move off `default` in `0.3.0`) |
+| `gpu-profiler` | no | Opt-in per-pass GPU timestamp forwarding (`lumina-engine/gpu-profiler`) into `WireFrameCapture` |
 | `wasm-websocket` | no | Browser reverse-connect WebSocket client (`WasmDevToolsClient`) for `wasm32` apps |
 | `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
-| `wasm-bridge` | no | *(Deprecated; removal in `0.3.0`)* `wasm-bindgen` exports for browser DevTools extensions (`wasm32`) — use `wasm-websocket` instead |
 | `mcp` | no | `lumina-mcp` binary: MCP server for AI agents |
 
 ## Installing & Building
@@ -184,7 +181,6 @@ cargo build                                  # default library (websocket)
 cargo build --release --features mcp --bin lumina-mcp
 cargo test --all-features
 cargo check --no-default-features --features wasm-websocket,debug-overlay --target wasm32-unknown-unknown
-cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
 ```
 
 ## Contributing

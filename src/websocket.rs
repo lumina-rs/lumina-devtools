@@ -1,7 +1,7 @@
 //! WebSocket transport adapter for the inspector protocol.
 //!
 //! Runs a local WebSocket server that external tools (Lumina Builder,
-//! browser extensions, CLI debuggers) connect to for live inspection.
+//! `lumina-mcp`, CLI debuggers) connect to for live inspection.
 //!
 //! # Architecture
 //!

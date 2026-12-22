@@ -1,6 +1,6 @@
 # Contributing to Lumina DevTools
 
-We welcome contributions from humans, AI agents, and organizations alike. Lumina DevTools is a transport layer: it carries the inspector data that [Lumina](https://github.com/lumina-rs/lumina) already produces to external tools over WebSocket, an MCP server, or a WASM bridge. It does not reimplement inspection, and a contribution that starts to is usually a Lumina change in disguise.
+We welcome contributions from humans, AI agents, and organizations alike. Lumina DevTools is a transport layer: it carries the inspector data that [Lumina](https://github.com/lumina-rs/lumina) already produces to external tools over WebSocket (native server or browser WASM reverse-connect) or an MCP server. It does not reimplement inspection, and a contribution that starts to is usually a Lumina change in disguise.
 
 ## Reporting Bugs and Requesting Features
 
@@ -8,7 +8,7 @@ You don't need a patch to contribute. Bugs, protocol gaps, and ideas for new too
 
 Most devtools bugs sit between two programs, so tell us about both sides:
 
-- **Which frontend** — the `lumina-mcp` server and the agent driving it, a raw WebSocket client, or the WASM bridge in a browser.
+- **Which frontend** — the `lumina-mcp` server and the agent driving it, Lumina Builder, or a raw WebSocket client (desktop or browser WASM reverse-connect).
 - **The app** — which Lumina app or example, built with which devtools feature, and how it calls `drain_input` and `tick`.
 - **What was sent and what came back.** The protocol is JSON; the messages around the failure, or the tool's log, usually pinpoint it.
 - **OS and display server.** Screenshots and input replay are the parts that differ per platform, so say whether you were on Wayland (and which compositor), X11, macOS, or Windows.
@@ -19,7 +19,7 @@ Feature requests should describe what a tool needs to see or do in a running app
 
 These hold for every change. If a feature can't be built within them, raise it in an issue before writing code.
 
-- **Protocol types are transport-agnostic.** Everything in `protocol` is plain `serde` data — no I/O, no threads, no winit types. It is the contract between apps and tools, and it must serialize the same over WebSocket, MCP, and the WASM bridge.
+- **Protocol types are transport-agnostic.** Everything in `protocol` is plain `serde` data — no I/O, no threads, no winit types. It is the contract between apps and tools, and it must serialize the same over native WebSocket, browser WASM reverse-connect, and MCP.
 - **The render thread is never blocked.** The WebSocket server runs on a background thread and talks to the app through channels. A tool that disconnects mid-frame, or never reads its socket, must not stall the app.
 - **Zero cost when unused.** Apps that don't depend on this crate pay nothing, and apps that do pay only for the features they enable. New dependencies are optional and gated behind the feature that needs them.
 - **Interaction goes through the app, never the OS.** Input is injected in window-content coordinates and replayed through the app's own event path; window screenshots are the app's swapchain readback. This is why the MCP server works identically on Wayland, where window positions don't exist and synthetic input is compositor-dependent. Don't add a code path that needs the window's screen position or an OS automation API — full-screen capture is the one deliberate exception, and it degrades through a fallback chain rather than failing.
@@ -46,7 +46,7 @@ cargo test --features mcp                   # MCP server tests
 cargo clippy --all-features --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-cargo check --no-default-features --features wasm-bridge --target wasm32-unknown-unknown
+cargo check --no-default-features --features wasm-websocket,debug-overlay --target wasm32-unknown-unknown
 ```
 
 The wasm check drops the default `websocket` feature on purpose: the native server has no place in a browser, and its dependencies don't build there.

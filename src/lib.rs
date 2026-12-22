@@ -2,21 +2,20 @@
 //!
 //! `lumina-devtools` provides transport adapters that expose Lumina's inspector
 //! API to external tools over WebSocket (both native server and browser WASM
-//! reverse-connect client) or WASM/JS bridge. It sits between the `lumina` core
-//! (which produces widget tree snapshots and events) and frontends like Lumina
-//! Builder, `lumina-mcp`, browser DevTools extensions, or CLI debuggers.
+//! reverse-connect client). It sits between the `lumina` core (which produces
+//! widget tree snapshots and events) and frontends like Lumina Builder,
+//! `lumina-mcp`, or CLI debuggers.
 //!
 //! # Architecture
 //!
 //! ```text
-//! Frontends (Lumina Builder, lumina-mcp, browser extension, CLI)
+//! Frontends (Lumina Builder, lumina-mcp, CLI)
 //!     │
 //!     ▼
 //! lumina-devtools (this crate)
 //! ├── protocol       ── JSON message format
 //! ├── websocket      ── native WebSocket server adapter (`DevToolsServer`)
-//! ├── wasm_websocket ── browser reverse-connect WS client (`WasmDevToolsClient`)
-//! └── wasm_bridge    ── deprecated WASM/JS bridge adapter (use `wasm_websocket`)
+//! └── wasm_websocket ── browser reverse-connect WS client (`WasmDevToolsClient`)
 //!     │
 //!     ▼
 //! lumina core (Inspector, ViewTree, InspectorData)
@@ -41,7 +40,7 @@
 //!
 //! Browsers cannot bind a listening TCP socket, so desktop tools like Lumina
 //! Builder listen locally (default `ws://127.0.0.1:9229`) while browser apps
-//! dial out with [`WasmDevToolsClient`]:
+//! dial out with `WasmDevToolsClient`:
 //!
 //! ```ignore
 //! use lumina_devtools::wasm_websocket::{WasmDevToolsClient, current_browser_devtools_url};
@@ -61,13 +60,6 @@ pub mod tracing_forwarder;
 mod input_replay;
 #[cfg(feature = "websocket")]
 pub mod websocket;
-
-#[cfg(feature = "wasm-bridge")]
-#[deprecated(
-    since = "0.2.1",
-    note = "superseded by `wasm_websocket` (`WasmDevToolsClient`); scheduled for removal in 0.3.0"
-)]
-pub mod wasm_bridge;
 
 #[cfg(feature = "wasm-websocket")]
 pub mod wasm_websocket;

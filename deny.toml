@@ -1,7 +1,7 @@
 # cargo-deny configuration — supply chain security for lumina-devtools
 # Run: cargo deny check
 
-# The MCP server and the wasm bridge are both optional, so a graph built from
+# The MCP server and the wasm-websocket client are both optional, so a graph built from
 # default features would miss rmcp, tokio, ashpd and image entirely — most of
 # this crate's dependency surface, and the part no other repo compiles.
 [graph]

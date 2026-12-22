@@ -16,9 +16,6 @@
 │  lumina-mcp ─────── AI agent automation, screenshots,       │
 │                     frame profiling, continuity checks      │
 │                                                             │
-│  Browser Extension ─ "Lumina" DevTools panel for            │
-│                      WASM-targeted apps                     │
-│                                                             │
 │  In-app Overlay ──── F12 toggle (lumina / lumina-ui,        │
 │                      does not require this crate)           │
 └────────────────────────────┬────────────────────────────────┘
@@ -41,8 +38,6 @@
 │  tracing_forwarder ─ tracing Layer → SpanOpen/Close/Event   │
 │                                                             │
 │  mcp ─────────────── lumina-mcp stdio server & app launcher │
-│                                                             │
-│  wasm_bridge ─────── deprecated wasm-bindgen exports        │
 └────────────────────────────┬────────────────────────────────┘
                              │ uses
 ┌────────────────────────────┴────────────────────────────────┐
@@ -117,13 +112,6 @@ Browser reverse-connect WebSocket client (feature: `wasm-websocket`, off by defa
 - Browsers cannot bind a listening TCP socket, so `WasmDevToolsClient` dials out via `web_sys::WebSocket` to a listening desktop tool (such as Lumina Builder's **Listen for Browser** mode on `ws://127.0.0.1:9229`)
 - Resolves its target from `?devtools=<port|url|off>` → `AppBuilder::devtools_url` → `ws://127.0.0.1:<port|9229>`
 - Retries with capped exponential backoff (1s → 5s), invokes the app's wake hook on open/message/close, and mirrors `DevToolsServer`'s full frame-loop surface (`drain_input`, `drain_inspector_commands`, `send_node_style`, `broadcast_selection`, continuity recording, async swapchain PNG screenshots, and `tick`) so `lumina-ui` drives both desktop and browser devtools — including `lumina-mcp`'s `listen` tool — through the same path
-
-### `wasm_bridge` *(deprecated)*
-
-WASM/JS bridge adapter (feature: `wasm-bridge`, off by default, deprecated in favor of `wasm_websocket` and scheduled for removal in `0.3.0`).
-
-- `#[wasm_bindgen]` exports for reading the widget tree and sending commands from browser DevTools extensions
-- Only compiled on `wasm32` targets
 
 ## Integration with Lumina Apps
 

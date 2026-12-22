@@ -20,7 +20,7 @@ body:
     id: frontend
     attributes:
       label: Frontend
-      description: lumina-mcp and the agent driving it, a raw WebSocket client, or the WASM bridge.
+      description: lumina-mcp and the agent driving it, Lumina Builder, or a raw WebSocket client.
       placeholder: lumina-mcp via Claude Code
     validations:
       required: true

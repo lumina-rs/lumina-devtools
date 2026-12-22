@@ -48,10 +48,10 @@ tracing = "0.1"
 winit = { version = "0.30", optional = true }
 
 # Screenshots cross the protocol as base64 PNG inside JSON.
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
-# WASM bridge & reverse-connect WebSocket client (optional, wasm32)
+# Browser reverse-connect WebSocket client (optional, wasm32)
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-time = { version = "1.1", optional = true }
@@ -88,17 +88,17 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"], opti
 proptest = "1.11"
 
 [features]
-default = ["websocket", "gpu-profiler"]
-websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite"]
+default = ["websocket"]
+websocket = ["tracing-subscriber/fmt", "tracing-subscriber/env-filter", "dep:winit", "dep:tungstenite", "dep:base64"]
 debug-overlay = ["lumina/debug-overlay"]
 gpu-profiler = ["lumina/gpu-profiler"]
-wasm-bridge = ["dep:wasm-bindgen"]
 wasm-websocket = [
     "dep:wasm-bindgen",
     "dep:js-sys",
     "dep:web-sys",
     "dep:winit",
     "dep:web-time",
+    "dep:base64",
     "lumina/png",
 ]
 mcp = [
@@ -107,6 +107,7 @@ mcp = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
     "dep:ashpd",
+    "dep:base64",
     "tracing-subscriber/fmt",
     "tracing-subscriber/env-filter",
     "dep:schemars",

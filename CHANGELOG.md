@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- Removed the deprecated `wasm-bridge` Cargo feature and `wasm_bridge` module (superseded by `wasm-websocket` / `WasmDevToolsClient`).
+- Removed `gpu-profiler` from `default` features (`default = ["websocket"]`); `gpu-profiler` (`lumina/gpu-profiler`) is now strictly opt-in so default builds do not allocate GPU timestamp query sets or forward per-pass GPU timings unless explicitly enabled.
+
 ## [0.2.2] - 2026-12-21
 
 ### Added
