@@ -54,14 +54,26 @@
 //! ```
 
 pub mod protocol;
+#[cfg(feature = "trace-capture")]
+pub mod trace;
 pub mod tracing_forwarder;
 
-#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
 mod input_replay;
-#[cfg(feature = "websocket")]
+#[cfg(any(
+    feature = "websocket",
+    all(feature = "auto-transport", not(target_arch = "wasm32"))
+))]
 pub mod websocket;
 
-#[cfg(feature = "wasm-websocket")]
+#[cfg(any(
+    feature = "wasm-websocket",
+    all(feature = "auto-transport", target_arch = "wasm32")
+))]
 pub mod wasm_websocket;
 
 #[cfg(feature = "mcp")]
@@ -77,13 +89,28 @@ pub use protocol::{
 };
 pub use tracing_forwarder::{TracingFilter, TracingForwarder};
 
+#[cfg(feature = "trace-capture")]
+pub use trace::{
+    TraceCapture, TraceError, TraceRecorderHandle, TraceRingConfig, TraceRingLayer, TraceSession,
+};
+
 // Re-export the primary WebSocket server API
-#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
 pub use input_replay::InjectedInput;
-#[cfg(feature = "websocket")]
+#[cfg(any(
+    feature = "websocket",
+    all(feature = "auto-transport", not(target_arch = "wasm32"))
+))]
 pub use websocket::{DevToolsError, DevToolsServer};
 
-#[cfg(feature = "wasm-websocket")]
+#[cfg(any(
+    feature = "wasm-websocket",
+    all(feature = "auto-transport", target_arch = "wasm32")
+))]
 pub use wasm_websocket::WasmDevToolsClient;
 
 /// Fuzzing & regression-corpus entry point exercising WebSocket frame decoding
@@ -95,9 +122,15 @@ pub fn fuzz_decode_frame(data: &[u8]) {
     }
     if let Ok(cmd) = serde_json::from_slice::<InspectorCommand>(data) {
         let _ = serde_json::to_vec(&cmd);
-        #[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+        #[cfg(any(
+            feature = "websocket",
+            feature = "wasm-websocket",
+            feature = "auto-transport"
+        ))]
         if let InspectorCommand::InjectInput { ref input, .. } = cmd {
             let _ = input_replay::expand(input, 2.0);
         }
     }
+    #[cfg(feature = "trace-capture")]
+    trace::fuzz_decode_trace(data);
 }

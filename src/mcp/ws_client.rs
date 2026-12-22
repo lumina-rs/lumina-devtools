@@ -272,6 +272,9 @@ impl DevToolsClient {
                             ProtocolMessage::SelectionChanged { .. }
                             | ProtocolMessage::NodeStyle { .. }
                             | ProtocolMessage::NodeStyleNotFound { .. }
+                            | ProtocolMessage::TraceCaptureStarted
+                            | ProtocolMessage::TraceDump { .. }
+                            | ProtocolMessage::TraceDumpFailed { .. }
                             | ProtocolMessage::Command(_) => {}
                         }
                     }

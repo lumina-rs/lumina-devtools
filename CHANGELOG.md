@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the deprecated `wasm-bridge` Cargo feature and `wasm_bridge` module (superseded by `wasm-websocket` / `WasmDevToolsClient`).
 - Removed `gpu-profiler` from `default` features (`default = ["websocket"]`); `gpu-profiler` (`lumina/gpu-profiler`) is now strictly opt-in so default builds do not allocate GPU timestamp query sets or forward per-pass GPU timings unless explicitly enabled.
 
+### Added
+- **Binary flight-recorder tracing (`trace` module, opt-in `trace-capture` feature with zero WebSocket/`tokio` deps):** added `TraceRingLayer` + `TraceRecorderHandle` + `install_flight_recorder` for pre-allocated per-frame binary capture, deterministic `.lumina-trace` v1 encode/decode (`encode_trace`, `decode_trace`, `fuzz_decode_trace`), indexed `TraceSession` analytics (dominant phase, rolling median baseline, GPU pass alignment, damage/diff/upload counters, anomaly pins, and state-machine swimlanes), and Perfetto / Chrome Trace Event JSON export (`export_chrome_trace_json`, `write_chrome_trace_json`).
+- **Remote trace dump protocol messages & target-aware `auto-transport` feature:** added `InspectorCommand::{StartTraceCapture, StopTraceCapture, DumpTraceRing}` and `ProtocolMessage::{TraceCaptureStarted, TraceDump, TraceDumpFailed}` wired through `DevToolsServer` and `WasmDevToolsClient`, plus `WasmDevToolsClient::trace_recorder()`.
+
 ## [0.2.2] - 2026-12-21
 
 ### Added

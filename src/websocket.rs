@@ -142,6 +142,9 @@ pub struct DevToolsServer {
     /// The continuity recording a tool has started, sampled every
     /// [`tick`](Self::tick) until it asks for the report.
     continuity: Mutex<Option<ContinuityRecording>>,
+    /// Optional binary flight-recorder handle for `StartTraceCapture`,
+    /// `StopTraceCapture`, and `DumpTraceRing`.
+    trace_recorder: Mutex<Option<crate::trace::TraceRecorderHandle>>,
 }
 
 /// A continuity recording in progress.
@@ -173,7 +176,20 @@ impl DevToolsServer {
             replayed_seqs: Mutex::new(Vec::new()),
             pending_inspector_commands: Mutex::new(VecDeque::new()),
             continuity: Mutex::new(None),
+            trace_recorder: Mutex::new(None),
         }
+    }
+
+    /// Attaches an external [`TraceRecorderHandle`](crate::trace::TraceRecorderHandle)
+    /// so remote tools can arm, stop, and dump the app's binary flight recorder.
+    pub fn set_trace_recorder(&self, recorder: crate::trace::TraceRecorderHandle) {
+        *lock_unpoisoned(&self.trace_recorder) = Some(recorder);
+    }
+
+    /// Returns a cloned handle to the attached trace flight recorder, if any.
+    #[must_use]
+    pub fn trace_recorder(&self) -> Option<crate::trace::TraceRecorderHandle> {
+        lock_unpoisoned(&self.trace_recorder).clone()
     }
 
     /// Sets a hook invoked whenever a command arrives from a connected tool.
@@ -280,6 +296,11 @@ impl DevToolsServer {
             self.tracing_enabled_flag(),
             self.tracing_filter(),
         );
+        let (ring_layer, ring_handle) =
+            crate::trace::TraceRingLayer::new(crate::trace::TraceRingConfig {
+                start_armed: false,
+                ..crate::trace::TraceRingConfig::default()
+            });
 
         use tracing_subscriber::Layer;
         use tracing_subscriber::layer::SubscriberExt;
@@ -289,12 +310,14 @@ impl DevToolsServer {
 
         if let Err(e) = tracing_subscriber::registry()
             .with(forwarder)
+            .with(ring_layer)
             .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
             .try_init()
         {
             self.stop();
             return Err(DevToolsError::TracingInitFailed(e.to_string()));
         }
+        self.set_trace_recorder(ring_handle);
 
         info!("DevTools server started on ws://127.0.0.1:{}", self.port);
         Ok(())
@@ -330,6 +353,11 @@ impl DevToolsServer {
             .map(|id| id.0);
         self.broadcast_snapshot_with_focus(view_tree, focused_id);
         self.handle_commands(renderer);
+        if let Some(recorder) = self.trace_recorder()
+            && recorder.is_armed()
+        {
+            recorder.record_wireframe(view_tree);
+        }
         self.record_continuity(view_tree);
         self.ack_replayed_input();
     }
@@ -360,6 +388,19 @@ impl DevToolsServer {
                 report: recording.recorder.finish(),
             });
         }
+    }
+
+    fn publish_trace_dump(&self, recorder: &crate::trace::TraceRecorderHandle) {
+        let capture = recorder.freeze_capture();
+        let frames = u64::try_from(capture.frames.len()).unwrap_or(u64::MAX);
+        let dropped_records = capture.metadata.dropped_records;
+        let bytes = capture.encode_bytes();
+        let trace_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        self.send_message(&ProtocolMessage::TraceDump {
+            trace_base64,
+            frames,
+            dropped_records,
+        });
     }
 
     /// Returns input tools have asked the app to replay, ready to dispatch.
@@ -533,6 +574,31 @@ impl DevToolsServer {
                     }),
                 }
             }
+            InspectorCommand::StartTraceCapture => match self.trace_recorder() {
+                Some(recorder) => {
+                    recorder.clear();
+                    recorder.set_armed(true);
+                    self.send_message(&ProtocolMessage::TraceCaptureStarted);
+                }
+                None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                    reason: "no trace flight recorder is attached".into(),
+                }),
+            },
+            InspectorCommand::StopTraceCapture => match self.trace_recorder() {
+                Some(recorder) => {
+                    recorder.set_armed(false);
+                    self.publish_trace_dump(&recorder);
+                }
+                None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                    reason: "no trace flight recorder is attached".into(),
+                }),
+            },
+            InspectorCommand::DumpTraceRing => match self.trace_recorder() {
+                Some(recorder) => self.publish_trace_dump(&recorder),
+                None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                    reason: "no trace flight recorder is attached".into(),
+                }),
+            },
             InspectorCommand::Highlight { .. }
             | InspectorCommand::Select { .. }
             | InspectorCommand::ClearSelection
@@ -1497,5 +1563,62 @@ mod tests {
         server.handle_command(InspectorCommand::DisableTracing, &mut None);
         assert!(!server.tracing_enabled());
         assert!(!forwarder.should_forward("lumina::compositor", &tracing::Level::ERROR));
+    }
+
+    #[test]
+    fn trace_capture_commands_arm_and_dump_binary_trace() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (server, rx) = capturing_server();
+        let (layer, handle) = crate::trace::TraceRingLayer::new(crate::trace::TraceRingConfig {
+            start_armed: false,
+            ..crate::trace::TraceRingConfig::default()
+        });
+        server.set_trace_recorder(handle.clone());
+
+        server.handle_command(InspectorCommand::StartTraceCapture, &mut None);
+        assert!(handle.is_armed());
+
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            let _frame = tracing::trace_span!(
+                crate::trace::FRAME_SPAN_NAME,
+                frame = 7_u64,
+                width = 800_u32,
+                height = 600_u32
+            )
+            .entered();
+            tracing::trace!(
+                x = 10_u32,
+                y = 20_u32,
+                w = 30_u32,
+                h = 40_u32,
+                "Damage region marked"
+            );
+        });
+
+        server.handle_command(InspectorCommand::StopTraceCapture, &mut None);
+        assert!(!handle.is_armed());
+
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(messages[0], ProtocolMessage::TraceCaptureStarted));
+        match &messages[1] {
+            ProtocolMessage::TraceDump {
+                trace_base64,
+                frames,
+                dropped_records,
+            } => {
+                assert_eq!(*frames, 1);
+                assert_eq!(*dropped_records, 0);
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(trace_base64)
+                    .expect("valid base64");
+                let decoded = crate::trace::decode_trace(&bytes).expect("valid .lumina-trace");
+                assert_eq!(decoded.frames.len(), 1);
+                assert_eq!(decoded.frames[0].frame_number, 7);
+            }
+            other => panic!("expected TraceDump, got {other:?}"),
+        }
     }
 }

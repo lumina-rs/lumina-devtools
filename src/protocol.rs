@@ -519,6 +519,16 @@ define_inspector_commands! {
         /// app answers with [`ProtocolMessage::ContinuityReport`], or
         /// [`ProtocolMessage::ContinuityFailed`] when nothing was recording.
         StopContinuityRecording,
+        /// Clear and arm the in-process binary trace flight recorder. The app
+        /// answers with [`ProtocolMessage::TraceCaptureStarted`] or
+        /// [`ProtocolMessage::TraceDumpFailed`] if no recorder is attached.
+        StartTraceCapture,
+        /// Disarm the in-process trace flight recorder and return the binary
+        /// `.lumina-trace` capture as [`ProtocolMessage::TraceDump`].
+        StopTraceCapture,
+        /// Snapshot the current trace flight-recorder ring buffer without
+        /// clearing or disarming it, answering with [`ProtocolMessage::TraceDump`].
+        DumpTraceRing,
     },
 }
 
@@ -624,6 +634,22 @@ pub enum ProtocolMessage {
     /// A continuity recording could not be reported.
     ContinuityFailed {
         /// Human-readable reason continuity recording failed.
+        reason: String,
+    },
+    /// The in-process trace flight recorder has been cleared and armed.
+    TraceCaptureStarted,
+    /// A frozen binary `.lumina-trace` flight-recorder capture.
+    TraceDump {
+        /// Base64-encoded `.lumina-trace` v1 binary payload.
+        trace_base64: String,
+        /// Number of frames included in the capture.
+        frames: u64,
+        /// Number of records evicted from the ring before the snapshot.
+        dropped_records: u64,
+    },
+    /// The app could not produce a trace capture dump.
+    TraceDumpFailed {
+        /// Human-readable reason the trace capture failed.
         reason: String,
     },
     /// The inspected app's selected element changed (e.g. user picked an
@@ -740,12 +766,20 @@ impl From<lumina::CapturePhase> for WireCapturePhase {
     }
 }
 
-#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
 pub(crate) fn is_internal_highlight_overlay(key: &str) -> bool {
     matches!(key, "__devtools_highlight" | "__inspector_highlight")
 }
 
-#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
 pub(crate) fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
     if node.id == focused_id {
         node.focused = Some(true);
@@ -762,7 +796,11 @@ pub(crate) fn mark_focused(node: &mut WidgetSnapshot, focused_id: u64) -> bool {
 /// Builds a full widget tree snapshot including visible overlay layers (menus,
 /// dropdowns, tooltips, modals), omitting internal inspector highlight overlays
 /// and tagging the currently focused node if one is present.
-#[cfg(any(feature = "websocket", feature = "wasm-websocket"))]
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
 pub(crate) fn snapshot_with_overlays(
     view_tree: &lumina::ViewTree,
     focused_id: Option<u64>,
@@ -783,7 +821,10 @@ pub(crate) fn snapshot_with_overlays(
 /// Returns `true` for commands that the host app runner consumes via
 /// `drain_inspector_commands` (highlighting, selection, live style editing,
 /// and explicit snapshot requests).
-#[cfg(feature = "wasm-websocket")]
+#[cfg(any(
+    feature = "wasm-websocket",
+    all(feature = "auto-transport", target_arch = "wasm32")
+))]
 pub(crate) fn is_inspector_command(cmd: &InspectorCommand) -> bool {
     matches!(
         cmd,
@@ -930,6 +971,9 @@ mod tests {
             InspectorCommand::CaptureScreenshot,
             InspectorCommand::StartContinuityRecording,
             InspectorCommand::StopContinuityRecording,
+            InspectorCommand::StartTraceCapture,
+            InspectorCommand::StopTraceCapture,
+            InspectorCommand::DumpTraceRing,
         ];
 
         for cmd in commands {

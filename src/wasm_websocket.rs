@@ -241,6 +241,7 @@ struct ClientInner {
     continuity: Option<ContinuityRecording>,
     frame_capture_enabled: bool,
     wake_hook: Option<Rc<dyn Fn()>>,
+    trace_recorder: Option<crate::trace::TraceRecorderHandle>,
 }
 
 impl ClientInner {
@@ -261,6 +262,7 @@ impl ClientInner {
             continuity: None,
             frame_capture_enabled: false,
             wake_hook: None,
+            trace_recorder: None,
         }
     }
 
@@ -338,6 +340,18 @@ impl WasmDevToolsClient {
             url: url.clone(),
             inner: Rc::new(RefCell::new(ClientInner::new(url))),
         }
+    }
+
+    /// Attaches a [`TraceRecorderHandle`](crate::trace::TraceRecorderHandle)
+    /// so desktop tools can arm, stop, and dump the browser app's binary trace
+    /// ring buffer.
+    pub fn set_trace_recorder(&self, recorder: crate::trace::TraceRecorderHandle) {
+        self.inner.borrow_mut().trace_recorder = Some(recorder);
+    }
+
+    /// Returns a clone of the attached trace recorder handle, if configured.
+    pub fn trace_recorder(&self) -> Option<crate::trace::TraceRecorderHandle> {
+        self.inner.borrow().trace_recorder.clone()
     }
 
     /// Returns the WebSocket URL this client connects to.
@@ -625,6 +639,60 @@ impl WasmDevToolsClient {
                 }
             }
             InspectorCommand::EnableTracing { .. } | InspectorCommand::DisableTracing => {}
+            InspectorCommand::StartTraceCapture => {
+                let recorder = self.inner.borrow().trace_recorder.clone();
+                match recorder {
+                    Some(rec) => {
+                        rec.clear();
+                        rec.set_armed(true);
+                        self.send_message(&ProtocolMessage::TraceCaptureStarted);
+                    }
+                    None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                        reason: "no trace flight recorder is attached".into(),
+                    }),
+                }
+            }
+            InspectorCommand::StopTraceCapture => {
+                let recorder = self.inner.borrow().trace_recorder.clone();
+                match recorder {
+                    Some(rec) => {
+                        rec.set_armed(false);
+                        let capture = rec.freeze_capture();
+                        let frames = u64::try_from(capture.frames.len()).unwrap_or(u64::MAX);
+                        let dropped_records = capture.metadata.dropped_records;
+                        let bytes = capture.encode_bytes();
+                        let trace_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        self.send_message(&ProtocolMessage::TraceDump {
+                            trace_base64,
+                            frames,
+                            dropped_records,
+                        });
+                    }
+                    None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                        reason: "no trace flight recorder is attached".into(),
+                    }),
+                }
+            }
+            InspectorCommand::DumpTraceRing => {
+                let recorder = self.inner.borrow().trace_recorder.clone();
+                match recorder {
+                    Some(rec) => {
+                        let capture = rec.freeze_capture();
+                        let frames = u64::try_from(capture.frames.len()).unwrap_or(u64::MAX);
+                        let dropped_records = capture.metadata.dropped_records;
+                        let bytes = capture.encode_bytes();
+                        let trace_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        self.send_message(&ProtocolMessage::TraceDump {
+                            trace_base64,
+                            frames,
+                            dropped_records,
+                        });
+                    }
+                    None => self.send_message(&ProtocolMessage::TraceDumpFailed {
+                        reason: "no trace flight recorder is attached".into(),
+                    }),
+                }
+            }
             other if is_inspector_command(&other) => {
                 self.inner
                     .borrow_mut()

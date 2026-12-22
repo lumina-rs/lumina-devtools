@@ -9,7 +9,7 @@ Lumina DevTools bridges Lumina's in-process inspector, profiler, and tracing pri
 - **Live widget tree inspection** — streams full `WidgetSnapshot` trees (bounds, padding, margin, accessibility attributes, and focus) after every rendered frame while a client is connected, and builds no snapshots when nobody is connected
 - **Bidirectional highlight & selection** — accepts remote `Highlight`, `Select`, and `ClearSelection` commands and broadcasts `SelectionChanged` back to tools when the user picks elements in the running app
 - **Frame profiling & GPU debug overlays** — streams compositor `FrameCapture` + CPU/damage/text-cache `WireFrameProfile` telemetry (`get_frame_stats`, plus per-pass GPU timestamps with the opt-in `gpu-profiler` feature) and switches GPU debug overlay modes (`debug-overlay` feature)
-- **Structured tracing forwarding** — forwards `tracing` spans and events (`TracingForwarder`) to connected tools
+- **Structured tracing & binary flight recorder (`trace-capture`)** — forwards live spans/events (`TracingForwarder`), or records a bounded in-memory binary ring buffer (`TraceRingLayer` / `.lumina-trace` v1) with zero WebSocket or `tokio` dependencies, indexed analytics (`TraceSession`), and Perfetto / Chrome Trace JSON export (`export_chrome_trace_json`)
 - **Protocol-driven input, screenshots, and motion continuity** — replays pointer/wheel/keyboard input in window-content coordinates, reads back swapchain PNG screenshots, and checks motion continuity across interactions
 - **Browser WASM reverse-connect (`wasm-websocket`)** — `WasmDevToolsClient` dials out from browser-hosted Lumina apps to a listening desktop tool (such as Lumina Builder's **Listen for Browser** mode) with automatic reconnect backoff and `?devtools=<port|url|off>` overrides
 
@@ -62,6 +62,28 @@ devtools.tick(&view_tree, Some(&mut renderer));
 ```
 
 Then connect from Lumina Builder, `lumina-mcp`, or any WebSocket client at `ws://127.0.0.1:9229`.
+
+### Lightweight Flight-Recorder Tracing (Plain `lumina-engine` Apps)
+
+Apps built directly on `lumina-engine` (without `lumina-ui` or a WebSocket server) can capture compact binary `.lumina-trace` dumps using the zero-WebSocket `trace-capture` feature:
+
+```toml
+[dependencies]
+lumina-devtools = { version = "0.2", default-features = false, features = ["trace-capture"] }
+```
+
+```rust
+use lumina_devtools::trace::{TraceRingConfig, install_flight_recorder};
+
+let recorder = install_flight_recorder(
+    TraceRingConfig::default().with_app_name("my-engine-app"),
+)?;
+// AppLoop enters `lumina.frame` automatically; custom loops can call `lumina::trace_frame_span`.
+// On a hotkey or anomaly trigger:
+recorder.dump_to_file("capture.lumina-trace")?;
+```
+
+Open `.lumina-trace` files in Lumina Builder's Live Connect **Trace Scope** tab, or export them to Perfetto / Chrome Trace JSON with `lumina_devtools::trace::export_chrome_trace_json(&capture.into_session())`.
 
 ## MCP server
 
@@ -161,6 +183,8 @@ See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/do
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `websocket` | yes | Local WebSocket server (`DevToolsServer`) and synthetic input replay |
+| `trace-capture` | no | Zero-WebSocket binary flight-recorder ring buffer, `.lumina-trace` v1 codec, `TraceSession` analyzer, and Perfetto JSON export |
+| `auto-transport` | no | Target-aware transport (`DevToolsServer` on desktop, `WasmDevToolsClient` on `wasm32`) |
 | `gpu-profiler` | no | Opt-in per-pass GPU timestamp forwarding (`lumina-engine/gpu-profiler`) into `WireFrameCapture` |
 | `wasm-websocket` | no | Browser reverse-connect WebSocket client (`WasmDevToolsClient`) for `wasm32` apps |
 | `debug-overlay` | no | Enables `SetDebugOverlay` GPU compositor debug modes (`z_index`, `render_layer`, `material_id`, `wireframe`) |
