@@ -1,6 +1,6 @@
 [package]
 name = "lumina-devtools"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "Developer tooling and remote inspection for Lumina UIs"
 license = "MIT OR Apache-2.0"
@@ -31,7 +31,7 @@ path = "src/bin/lumina_mcp.rs"
 required-features = ["mcp"]
 
 [dependencies]
-lumina = { package = "lumina-engine", version = "0.2", features = ["devtools"] }
+lumina = { package = "lumina-engine", version = "0.3", features = ["devtools"] }
 
 # Serialization for the inspector protocol
 serde = { version = "1", features = ["derive"] }

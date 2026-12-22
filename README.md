@@ -21,7 +21,7 @@ For custom `lumina` apps integrating `lumina-devtools` directly:
 
 ```toml
 [dependencies]
-lumina-devtools = "0.2"
+lumina-devtools = "0.3"
 ```
 
 ```rust
@@ -69,7 +69,7 @@ Apps built directly on `lumina-engine` (without `lumina-ui` or a WebSocket serve
 
 ```toml
 [dependencies]
-lumina-devtools = { version = "0.2", default-features = false, features = ["trace-capture"] }
+lumina-devtools = { version = "0.3", default-features = false, features = ["trace-capture"] }
 ```
 
 ```rust
@@ -94,7 +94,7 @@ Open `.lumina-trace` files in Lumina Builder's Live Connect **Trace Scope** tab,
 - **Window screenshots** (`screenshot`) — read back from the app's swapchain by the app itself (exact window content, no decorations, no overlapping windows). If the surface cannot be read back, the OS captures the screen instead, cropped to the window where the platform reports a position.
 - **Full-screen screenshots** (`full_screen: true`) — captured through the OS. On Linux the XDG desktop portal is asked first (Wayland and X11), then `spectacle` (KDE), `gnome-screenshot`, `grim` (wlroots), and ImageMagick's `import` (X11) in turn. macOS uses `screencapture`. If the portal does not answer within 15 seconds, the fallbacks run.
 - **Continuity** (`check_continuity`) — performs one interaction while the app records where every view is painted on each frame, and reports each region whose position, size, zoom, scroll, or opacity jumped instead of moving. A jump beside something that moved continuously flags a visual discontinuity as plain text without needing screenshots.
-- **Profiling, overlays & tracing** — `get_frame_stats` (GPU/CPU phase percentiles, damage area, delta uploads, text-cache hit rate, plus optional raw JSONL dump), `set_debug_overlay` (`none`, `z_index`, `render_layer`, `material_id`, `wireframe`), and `get_tracing_snapshot` (buffered spans and events).
+- **Profiling, overlays & tracing** — `get_frame_stats` (GPU/CPU phase percentiles, damage area, delta uploads, text-cache hit rate, plus optional raw JSONL dump), `set_debug_overlay` (`none`, `z_index`, `render_layer`, `material_id`, `wireframe`), `get_tracing_snapshot` (buffered spans and events), and binary flight-recorder trace diagnostics (`capture_trace`, `summarize_trace` with optional A/B baseline diff, and `inspect_trace_frame`).
 
 Nothing X11-specific is required on Linux.
 
@@ -171,10 +171,11 @@ All messages are JSON objects tagged by `"type"`.
 - **InputAck** — an `InjectInput` was replayed and a frame rendered, or rejected with a reason
 - **Screenshot** / **ScreenshotFailed** — swapchain frame read back as base64 PNG, or why it failed
 - **ContinuityRecordingStarted** / **ContinuityReport** / **ContinuityFailed** — continuity recording baseline ack, analysis report, or error
+- **TraceCaptureStarted** / **TraceDump** / **TraceDumpFailed** — binary flight-recorder capture ack, base64 `.lumina-trace` dump payload, or capture/dump error
 
 ### Tool → App
 
-- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `RequestNodeStyle`, `SetProperty` (typed `LiveProperty`), `ClearProperty` (`LivePropertyField`), `ClearAllProperties`, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`
+- **Command** — `RequestSnapshot`, `Highlight`, `Select`, `ClearSelection`, `RequestNodeStyle`, `SetProperty` (typed `LiveProperty`), `ClearProperty` (`LivePropertyField`), `ClearAllProperties`, `EnableFrameCapture`, `DisableFrameCapture`, `SetDebugOverlay`, `EnableTracing`, `DisableTracing`, `RequestWindowInfo`, `Resize`, `InjectInput`, `CaptureScreenshot`, `StartContinuityRecording`, `StopContinuityRecording`, `StartTraceCapture`, `StopTraceCapture`, `DumpTraceRing`
 
 See [docs/protocol.md](https://github.com/lumina-rs/lumina-devtools/blob/main/docs/protocol.md) for wire formats and examples.
 

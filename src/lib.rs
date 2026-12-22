@@ -14,6 +14,7 @@
 //!     ▼
 //! lumina-devtools (this crate)
 //! ├── protocol       ── JSON message format
+//! ├── trace          ── binary flight-recorder ring buffer & `.lumina-trace` analytics (`trace-capture`)
 //! ├── websocket      ── native WebSocket server adapter (`DevToolsServer`)
 //! └── wasm_websocket ── browser reverse-connect WS client (`WasmDevToolsClient`)
 //!     │
