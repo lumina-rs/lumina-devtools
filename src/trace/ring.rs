@@ -34,6 +34,37 @@ pub const DEFAULT_RING_BYTES: usize = 16 * 1024 * 1024;
 /// bucket so unbounded dynamic strings cannot defeat the ring's byte budget.
 const MAX_INTERNED_STRINGS: usize = 65_536;
 
+/// Default third-party dependency target prefixes excluded below `WARN`
+/// severity so high-volume GPU driver, shader compiler, font, and windowing
+/// `TRACE`/`DEBUG` logs do not flood the flight-recorder ring buffer while
+/// `lumina*` and downstream user application spans capture at full fidelity.
+pub const DEFAULT_EXCLUDED_TARGET_PREFIXES: &[&str] = &[
+    "wgpu",
+    "naga",
+    "winit",
+    "cosmic_text",
+    "fontdb",
+    "taffy",
+    "sctk",
+    "calloop",
+    "smithay",
+    "mio",
+    "tokio",
+    "tungstenite",
+    "accesskit",
+    "resvg",
+    "usvg",
+    "swash",
+    "harfrust",
+    "skrifa",
+    "objc",
+    "metal",
+    "ash",
+    "arboard",
+    "muda",
+    "notify",
+];
+
 /// Configuration for [`TraceRingLayer`].
 #[derive(Debug, Clone)]
 pub struct TraceRingConfig {
@@ -42,8 +73,12 @@ pub struct TraceRingConfig {
     /// Minimum tracing severity captured into the ring (default: `TRACE`).
     pub min_level: tracing::Level,
     /// Optional target prefix filter (e.g. `Some("lumina")`); `None` captures
-    /// all targets (including downstream app spans).
+    /// all non-excluded targets (including downstream app spans).
     pub target_prefix: Option<String>,
+    /// Target prefixes suppressed below `WARN` severity (default:
+    /// [`DEFAULT_EXCLUDED_TARGET_PREFIXES`]). Warnings and errors from all
+    /// targets are always captured regardless of this list.
+    pub excluded_target_prefixes: Vec<String>,
     /// Whether the recorder starts armed immediately (default: `true`).
     pub start_armed: bool,
     /// Application label recorded in capture metadata.
@@ -58,6 +93,10 @@ impl Default for TraceRingConfig {
             max_bytes: DEFAULT_RING_BYTES,
             min_level: tracing::Level::TRACE,
             target_prefix: None,
+            excluded_target_prefixes: DEFAULT_EXCLUDED_TARGET_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             start_armed: true,
             app_name: String::from("lumina-app"),
             target_fps: 60.0,
@@ -93,6 +132,15 @@ impl TraceRingConfig {
     pub fn with_target_prefix(mut self, prefix: impl Into<String>) -> Self {
         let p = prefix.into();
         self.target_prefix = if p.is_empty() { None } else { Some(p) };
+        self
+    }
+
+    /// Clears the default third-party target exclusions so even noisy
+    /// dependency `TRACE`/`DEBUG` logs (`wgpu`, `naga`, `winit`, etc.) are
+    /// recorded.
+    #[must_use]
+    pub fn include_all_dependencies(mut self) -> Self {
+        self.excluded_target_prefixes.clear();
         self
     }
 }
@@ -710,6 +758,7 @@ pub struct TraceRingLayer {
     next_wire_id: AtomicU64,
     min_level: tracing::Level,
     target_prefix: Option<String>,
+    excluded_target_prefixes: Vec<String>,
 }
 
 impl TraceRingLayer {
@@ -719,6 +768,7 @@ impl TraceRingLayer {
         let armed = Arc::new(AtomicBool::new(config.start_armed));
         let min_level = config.min_level;
         let target_prefix = config.target_prefix.clone();
+        let excluded_target_prefixes = config.excluded_target_prefixes.clone();
         let state = Arc::new(Mutex::new(RingState::new(config)));
         let session_start = Instant::now();
         let handle = TraceRecorderHandle {
@@ -733,24 +783,36 @@ impl TraceRingLayer {
             next_wire_id: AtomicU64::new(1),
             min_level,
             target_prefix,
+            excluded_target_prefixes,
         };
         (layer, handle)
     }
 
     #[inline]
-    fn should_record(&self, meta: &Metadata<'_>) -> bool {
-        if !self.armed.load(Ordering::Relaxed) {
-            return false;
-        }
+    fn target_allowed(&self, meta: &Metadata<'_>) -> bool {
         if *meta.level() > self.min_level {
             return false;
         }
+        let target = meta.target();
         if let Some(ref prefix) = self.target_prefix
-            && !meta.target().starts_with(prefix.as_str())
+            && !target.starts_with(prefix.as_str())
         {
             return false;
         }
-        true
+        // Always retain WARN and ERROR from any crate; filter noisy third-party
+        // dependencies only for INFO / DEBUG / TRACE.
+        !(*meta.level() > tracing::Level::WARN
+            && self.excluded_target_prefixes.iter().any(|p| {
+                target == p.as_str()
+                    || target
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.starts_with("::") || rest.starts_with('_'))
+            }))
+    }
+
+    #[inline]
+    fn should_record(&self, meta: &Metadata<'_>) -> bool {
+        self.armed.load(Ordering::Relaxed) && self.target_allowed(meta)
     }
 
     #[inline]
@@ -768,6 +830,10 @@ impl<S> Layer<S> for TraceRingLayer
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        self.target_allowed(metadata)
+    }
+
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let meta = attrs.metadata();
         if !self.should_record(meta) {
