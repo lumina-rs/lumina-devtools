@@ -4,9 +4,10 @@
 
 use lumina_devtools::trace::{
     AnomalyKind, CallsiteInfo, CallsiteKind, DominantPhase, FRAME_SPAN_NAME, FieldEntry,
-    FieldValue, FrameChunk, SwimlaneTrack, TRACE_MAGIC, TraceCapture, TraceCaptureMetadata,
-    TraceError, TraceLevel, TraceRecord, TraceRingConfig, TraceRingLayer, TraceSession,
-    WireframeNode, decode_trace, encode_trace, export_chrome_trace_json, fuzz_decode_trace,
+    FieldValue, FrameChunk, SwimlaneTrack, TRACE_MAGIC, TraceAnalyzerConfig, TraceBudget,
+    TraceCapture, TraceCaptureMetadata, TraceError, TraceLevel, TraceRecord, TraceRingConfig,
+    TraceRingLayer, TraceSession, WireframeNode, decode_trace, encode_trace,
+    export_chrome_trace_json, fuzz_decode_trace,
 };
 use proptest::prelude::*;
 use tracing_subscriber::layer::SubscriberExt;
@@ -413,4 +414,279 @@ proptest! {
     fn proptest_fuzz_decode_never_panics(data in proptest::collection::vec(any::<u8>(), 0..512)) {
         fuzz_decode_trace(&data);
     }
+}
+
+#[test]
+fn user_instrumentation_markers_custom_swimlanes_counters_and_analyzer_rules() {
+    let (layer, handle) = TraceRingLayer::new(TraceRingConfig::default().with_app_name("user-app"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+
+    tracing::subscriber::with_default(subscriber, || {
+        let _frame = tracing::trace_span!(
+            FRAME_SPAN_NAME,
+            frame = 1_u64,
+            width = 800_u32,
+            height = 600_u32
+        )
+        .entered();
+        handle.mark("opened settings");
+        {
+            let _sync = tracing::info_span!("sync_inbox").entered();
+            tracing::info!(
+                lumina.swimlane = "Network",
+                endpoint = "/v1/inbox",
+                "sync complete"
+            );
+            tracing::info!(
+                lumina.counter = "active_nodes",
+                value = 1420_u64,
+                max = 2000_u64,
+                unit = "nodes"
+            );
+            tracing::warn!(lumina.anomaly = "token_refresh_slow", "refreshed auth");
+        }
+    });
+
+    let capture = handle.freeze_capture();
+    let cfg = TraceAnalyzerConfig::default().with_phase_rule("sync_inbox", DominantPhase::Input);
+    let session = capture.into_session_with_config(cfg);
+
+    let custom_tracks = session.custom_swimlane_tracks();
+    assert_eq!(custom_tracks, vec!["Markers", "Network"]);
+    assert!(session.swimlanes().iter().any(|e| {
+        e.track == SwimlaneTrack::Custom
+            && e.track_name() == "Markers"
+            && e.label == "opened settings"
+    }));
+    assert!(session.swimlanes().iter().any(|e| {
+        e.track == SwimlaneTrack::Custom
+            && e.track_name() == "Network"
+            && e.label == "sync complete"
+    }));
+
+    let f0 = session.frame(0).expect("frame 0");
+    assert_eq!(f0.custom_counters.len(), 1);
+    assert_eq!(f0.custom_counters[0].name, "active_nodes");
+    assert!((f0.custom_counters[0].value - 1420.0).abs() < 0.01);
+    assert_eq!(f0.custom_counters[0].unit.as_deref(), Some("nodes"));
+    assert!(f0.anomalies.iter().any(|a| a.kind == AnomalyKind::Marker));
+    assert!(
+        f0.anomalies
+            .iter()
+            .any(|a| { a.kind == AnomalyKind::UserAnomaly && a.label == "token_refresh_slow" })
+    );
+    assert!(
+        f0.spans
+            .iter()
+            .any(|s| s.name == "sync_inbox" && s.phase == DominantPhase::Input),
+        "custom phase rule must override default App phase"
+    );
+}
+
+#[test]
+fn spike_trigger_fires_outside_lock_and_respects_cooldown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_cb = Arc::clone(&fired);
+    let (layer, _handle) = TraceRingLayer::new(TraceRingConfig::default().on_frame_spike(
+        0.5,
+        Duration::from_secs(60),
+        move |info, capture| {
+            assert!(info.duration_us > info.threshold_us);
+            assert!(!capture.frames.is_empty());
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+        },
+    ));
+    let subscriber = tracing_subscriber::registry().with(layer);
+
+    tracing::subscriber::with_default(subscriber, || {
+        for frame_no in 1..=2_u64 {
+            let _frame = tracing::trace_span!(FRAME_SPAN_NAME, frame = frame_no).entered();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "spike trigger should fire on first spike and respect cooldown on second"
+    );
+}
+
+#[test]
+fn redact_strings_scrubs_user_payloads_while_preserving_diagnostics() {
+    let (layer, handle) = TraceRingLayer::new(TraceRingConfig::default());
+    let subscriber = tracing_subscriber::registry().with(layer);
+
+    tracing::subscriber::with_default(subscriber, || {
+        let _frame = tracing::trace_span!(FRAME_SPAN_NAME, frame = 1_u64).entered();
+        let _span = tracing::info_span!(
+            "load_document",
+            secret_path = "/Users/alice/tax-return-2026.pdf"
+        )
+        .entered();
+        tracing::info!(
+            user_email = "alice@example.com",
+            "Opened private document tax-return-2026.pdf"
+        );
+        tracing::trace!(
+            instances = 12_u32,
+            batches = 1_u32,
+            has_blur = false,
+            material_count = 1_u32,
+            buffer = "foreground",
+            "quad buffer upload"
+        );
+    });
+
+    let redacted = handle.freeze_capture().redact_strings();
+    let encoded = encode_trace(&redacted);
+    let decoded = decode_trace(&encoded).expect("redacted capture must decode");
+
+    // Sensitive user strings must not survive anywhere in the string table.
+    assert!(
+        !decoded
+            .strings
+            .iter()
+            .any(|s| s.contains("alice") || s.contains("tax-return")),
+        "PII leaked into redacted string table: {:?}",
+        decoded.strings
+    );
+
+    // Structural callsites and Lumina diagnostic telemetry must survive intact.
+    let session = decoded.into_session();
+    let f0 = session.frame(0).expect("frame 0");
+    assert!(f0.spans.iter().any(|s| s.name == "load_document"));
+    assert_eq!(f0.quad_uploads.len(), 1);
+    assert_eq!(f0.quad_uploads[0].buffer, "foreground");
+    assert_eq!(f0.quad_uploads[0].instances, 12);
+}
+
+#[test]
+fn hotspots_ab_diff_and_ci_budget_checks() {
+    let make_capture = |span_dur_us: u64, created_nodes: u32| -> TraceSession {
+        let mut metadata = TraceCaptureMetadata::default();
+        metadata.app_name = "bench".to_owned();
+        metadata.target_fps = 60.0;
+        let capture = TraceCapture {
+            metadata,
+            strings: vec![
+                FRAME_SPAN_NAME.to_owned(),
+                "lumina".to_owned(),
+                "render_list".to_owned(),
+                "layout diff complete".to_owned(),
+                "created".to_owned(),
+                "fully_reused".to_owned(),
+            ],
+            callsites: vec![
+                CallsiteInfo {
+                    id: 0,
+                    name: 0,
+                    target: 1,
+                    level: TraceLevel::Trace,
+                    kind: CallsiteKind::Span,
+                    file: None,
+                    line: None,
+                },
+                CallsiteInfo {
+                    id: 1,
+                    name: 2,
+                    target: 1,
+                    level: TraceLevel::Debug,
+                    kind: CallsiteKind::Span,
+                    file: None,
+                    line: None,
+                },
+                CallsiteInfo {
+                    id: 2,
+                    name: 3,
+                    target: 1,
+                    level: TraceLevel::Debug,
+                    kind: CallsiteKind::Event,
+                    file: None,
+                    line: None,
+                },
+            ],
+            frames: vec![FrameChunk {
+                frame_number: 1,
+                start_us: 0,
+                end_us: span_dur_us + 500,
+                viewport: (1280, 720),
+                dropped_before: 0,
+                records: vec![
+                    TraceRecord::SpanOpen {
+                        wire_id: 1,
+                        parent_id: None,
+                        callsite_id: 0,
+                        ts_us: 0,
+                        fields: vec![],
+                    },
+                    TraceRecord::SpanOpen {
+                        wire_id: 2,
+                        parent_id: Some(1),
+                        callsite_id: 1,
+                        ts_us: 100,
+                        fields: vec![],
+                    },
+                    TraceRecord::Event {
+                        span_id: Some(2),
+                        callsite_id: 2,
+                        ts_us: 150,
+                        message: Some(3),
+                        fields: vec![
+                            FieldEntry {
+                                name: 4,
+                                value: FieldValue::U64(u64::from(created_nodes)),
+                            },
+                            FieldEntry {
+                                name: 5,
+                                value: FieldValue::U64(100),
+                            },
+                        ],
+                    },
+                    TraceRecord::SpanClose {
+                        wire_id: 2,
+                        duration_us: span_dur_us,
+                    },
+                    TraceRecord::SpanClose {
+                        wire_id: 1,
+                        duration_us: span_dur_us + 500,
+                    },
+                ],
+                wireframe: None,
+            }],
+        };
+        capture.into_session()
+    };
+
+    let baseline = make_capture(10_000, 12);
+    let candidate = make_capture(3_000, 0);
+
+    let hotspots = candidate.hotspots();
+    assert_eq!(hotspots.len(), 1);
+    assert_eq!(hotspots[0].name, "render_list");
+    assert_eq!(hotspots[0].self_us, 3_000);
+
+    let diff = candidate.diff_against(&baseline);
+    assert_eq!(diff.median_frame_delta_us, -7_000);
+    assert!(diff.candidate_reuse_ratio > diff.baseline_reuse_ratio);
+    assert!(
+        diff.span_deltas
+            .iter()
+            .any(|d| d.name == "render_list" && d.delta_us == -7_000)
+    );
+
+    let tight_budget = TraceBudget::default()
+        .max_p95_ms(5.0)
+        .max_layout_churn_frames(0);
+    assert!(candidate.check_budget(&tight_budget).is_ok());
+    let errs = baseline
+        .check_budget(&tight_budget)
+        .expect_err("slow baseline should fail tight budget");
+    assert_eq!(errs.len(), 2);
 }

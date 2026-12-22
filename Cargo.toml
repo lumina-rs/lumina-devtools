@@ -129,6 +129,7 @@ auto-transport = [
     "lumina/png",
 ]
 mcp = [
+    "trace-capture",
     "dep:base64",
     "dep:rmcp",
     "dep:tokio",

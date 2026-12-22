@@ -296,6 +296,49 @@ pub struct TracingSnapshotParams {
     pub target: Option<String>,
 }
 
+/// Parameters for the `capture_trace` MCP tool.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct CaptureTraceParams {
+    /// `"dump"` snapshots the live flight-recorder ring immediately (default);
+    /// `"record"` clears/arms the ring, records for `duration_ms`, then stops and pulls.
+    pub mode: Option<String>,
+    /// Recording duration in milliseconds when `mode == "record"` (default: 1000).
+    pub duration_ms: Option<u64>,
+    /// Optional filesystem path to save the `.lumina-trace` capture for visual
+    /// inspection in Lumina Builder or `try-trace.html`.
+    pub save_path: Option<String>,
+    /// When `true`, scrubs dynamic string payloads (`TraceCapture::redact_strings`)
+    /// before saving to `save_path` (default: `false`).
+    pub redact: Option<bool>,
+    /// Maximum number of top span hotspots to include in the returned summary (default: 10).
+    pub top_spans: Option<usize>,
+}
+
+/// Parameters for the `summarize_trace` MCP tool.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SummarizeTraceParams {
+    /// Optional path to a `.lumina-trace` file. If omitted, summarizes the last
+    /// trace captured via `capture_trace`.
+    pub path: Option<String>,
+    /// Optional path to a baseline `.lumina-trace` file for A/B diff comparison.
+    pub baseline_path: Option<String>,
+    /// Maximum number of top span hotspots to include (default: 10).
+    pub top_spans: Option<usize>,
+}
+
+/// Parameters for the `inspect_trace_frame` MCP tool.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct InspectTraceFrameParams {
+    /// Zero-based frame index to inspect. When omitted, selects the slowest
+    /// (worst) frame in the session.
+    pub frame_index: Option<usize>,
+    /// Optional path to a `.lumina-trace` file. If omitted, inspects the last
+    /// trace captured via `capture_trace`.
+    pub path: Option<String>,
+    /// Optional substring filter applied to span names and targets.
+    pub span_filter: Option<String>,
+}
+
 /// One step inside a [`BatchParams`] sequence.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -410,6 +453,7 @@ pub struct LuminaMcpServer {
     ws_url: Arc<Mutex<String>>,
     listener_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     browser_connected: Arc<Notify>,
+    last_trace_session: Arc<Mutex<Option<crate::trace::TraceSession>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -428,6 +472,7 @@ impl LuminaMcpServer {
             ws_url: Arc::new(Mutex::new(DEFAULT_WS_URL.to_string())),
             listener_task: Arc::new(Mutex::new(None)),
             browser_connected: Arc::new(Notify::new()),
+            last_trace_session: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
         }
     }
@@ -1768,6 +1813,115 @@ impl LuminaMcpServer {
     }
 
     #[tool(
+        description = "Capture a structured binary flight-recorder trace (.lumina-trace) from the connected Lumina app without firehose text spam. Use mode='dump' (default) to snapshot the live ring buffer immediately, or mode='record' with duration_ms to record a fresh window. Returns p50/p95/worst frame timings, top span hotspots, layout reuse, batch counts, and anomalies, and caches the session for summarize_trace / inspect_trace_frame."
+    )]
+    async fn capture_trace(&self, Parameters(params): Parameters<CaptureTraceParams>) -> String {
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let mode = params.mode.as_deref().unwrap_or("dump");
+        let bytes = match mode {
+            "record" => {
+                if let Err(e) = client.start_trace_capture().await {
+                    return format!("Failed to start trace capture: {e}");
+                }
+                let ms = params.duration_ms.unwrap_or(1000).clamp(50, 30_000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                match client.stop_trace_capture().await {
+                    Ok(b) => b,
+                    Err(e) => return format!("Failed to stop/pull trace capture: {e}"),
+                }
+            }
+            "dump" => match client.dump_trace_ring().await {
+                Ok(b) => b,
+                Err(e) => return format!("Failed to dump trace ring: {e}"),
+            },
+            other => {
+                return format!(
+                    "Error: unknown capture_trace mode \"{other}\" (expected \"dump\" or \"record\")"
+                );
+            }
+        };
+
+        let capture = match crate::trace::TraceCapture::decode_bytes(&bytes) {
+            Ok(c) => c,
+            Err(e) => return format!("Failed to decode .lumina-trace payload: {e}"),
+        };
+
+        let mut save_note = String::new();
+        if let Some(ref path) = params.save_path {
+            let to_write = if params.redact.unwrap_or(false) {
+                capture.redact_strings()
+            } else {
+                capture.clone()
+            };
+            match to_write.write_to_file(path) {
+                Ok(n) => {
+                    let red_tag = if params.redact.unwrap_or(false) {
+                        " (redacted)"
+                    } else {
+                        ""
+                    };
+                    save_note = format!("\nSaved{red_tag}: {path} ({n} bytes)");
+                }
+                Err(e) => {
+                    save_note = format!("\nWarning: failed to save {path}: {e}");
+                }
+            }
+        }
+
+        let session = capture.into_session();
+        let top_n = params.top_spans.unwrap_or(10).clamp(1, 50);
+        let summary = format_trace_session_summary(&session, None, top_n);
+        *self.last_trace_session.lock().await = Some(session);
+        format!("{summary}{save_note}")
+    }
+
+    #[tool(
+        description = "Summarize a .lumina-trace file (or the last capture from capture_trace), optionally diffing against a baseline .lumina-trace file for before/after A/B regression analysis."
+    )]
+    async fn summarize_trace(
+        &self,
+        Parameters(params): Parameters<SummarizeTraceParams>,
+    ) -> String {
+        let session = match self.resolve_trace_session(params.path.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let baseline = match params.baseline_path.as_deref() {
+            Some(bp) => match load_trace_session_file(bp) {
+                Ok(b) => Some(b),
+                Err(e) => return format!("Failed to load baseline {bp}: {e}"),
+            },
+            None => None,
+        };
+        let top_n = params.top_spans.unwrap_or(10).clamp(1, 50);
+        format_trace_session_summary(&session, baseline.as_ref(), top_n)
+    }
+
+    #[tool(
+        description = "Inspect one frame from the last capture_trace (or a .lumina-trace file): hierarchical CPU spans with self/total time vs quiet median, GPU passes, layout diff counters, quad/text uploads, damage rects, anomalies, and pinned events. Defaults to the slowest frame when frame_index is omitted."
+    )]
+    async fn inspect_trace_frame(
+        &self,
+        Parameters(params): Parameters<InspectTraceFrameParams>,
+    ) -> String {
+        let session = match self.resolve_trace_session(params.path.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let frame = match params.frame_index {
+            Some(idx) => session.frame(idx),
+            None => session.worst_frame(),
+        };
+        let Some(frame) = frame else {
+            return "Trace session contains no frames.".to_string();
+        };
+        format_trace_frame_detail(&session, frame, params.span_filter.as_deref())
+    }
+
+    #[tool(
         description = "Resize the app window to a target content size in logical pixels (desktop only — the devtools server does not run on wasm). This is a request to the windowing system: the window manager may clamp it (minimum window size, display bounds), so the reported size is the actual resulting content size, which can differ from the target. A clamped resize is a normal outcome, not an error."
     )]
     async fn resize(&self, Parameters(params): Parameters<ResizeParams>) -> String {
@@ -1903,14 +2057,383 @@ impl ServerHandler for LuminaMcpServer {
             "MCP server for Lumina UI apps. Tools: launch, connect, listen, list_elements, \
                  click, drag, hover, type_text, press_key, scroll, resize, screenshot, \
                  wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
-                 get_tracing_snapshot, batch.",
+                 get_tracing_snapshot, capture_trace, summarize_trace, inspect_trace_frame, batch.",
         )
     }
+}
+
+impl LuminaMcpServer {
+    async fn resolve_trace_session(
+        &self,
+        path: Option<&str>,
+    ) -> Result<crate::trace::TraceSession, String> {
+        if let Some(p) = path {
+            load_trace_session_file(p)
+        } else {
+            self.last_trace_session
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| {
+                    "No trace session cached yet. Call capture_trace first or pass a .lumina-trace path."
+                        .to_string()
+                })
+        }
+    }
+}
+
+fn load_trace_session_file(path: &str) -> Result<crate::trace::TraceSession, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+    let capture = crate::trace::TraceCapture::decode_bytes(&bytes)
+        .map_err(|e| format!("Failed to decode {path}: {e}"))?;
+    Ok(capture.into_session())
+}
+
+fn format_us_compact(us: u64) -> String {
+    if us >= 1000 {
+        format!("{:.2} ms", us as f64 / 1000.0)
+    } else {
+        format!("{us} µs")
+    }
+}
+
+fn format_signed_us(delta_us: i64) -> String {
+    let sign = if delta_us > 0 { "+" } else { "" };
+    if delta_us.abs() >= 1000 {
+        format!("{sign}{:.2} ms", delta_us as f64 / 1000.0)
+    } else {
+        format!("{sign}{delta_us} µs")
+    }
+}
+
+fn format_trace_session_summary(
+    session: &crate::trace::TraceSession,
+    baseline: Option<&crate::trace::TraceSession>,
+    top_spans: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let meta = &session.capture().metadata;
+    let frames = session.frames();
+    let base = session.baseline();
+    let budget_us = session.budget_us();
+    let over_budget = frames.iter().filter(|f| f.duration_us > budget_us).count();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Trace Summary: {} ({}, {} frames, target {:.0} fps / {} budget)",
+        meta.app_name,
+        meta.platform,
+        frames.len(),
+        meta.target_fps,
+        format_us_compact(budget_us),
+    );
+    let _ = writeln!(
+        out,
+        "Frame times: median {} · p95 {} · over budget: {}/{}",
+        format_us_compact(base.median_frame_us),
+        format_us_compact(base.p95_frame_us),
+        over_budget,
+        frames.len(),
+    );
+    if let Some(worst) = session.worst_frame() {
+        let _ = writeln!(
+            out,
+            "Worst frame: index={} (frame #{}) · {} · dominant={}",
+            worst.frame_index,
+            worst.frame_number,
+            format_us_compact(worst.duration_us),
+            worst.dominant_phase.label(),
+        );
+    }
+    if meta.dropped_records > 0 || meta.dropped_frames > 0 {
+        let _ = writeln!(
+            out,
+            "Ring drops: {} frames / {} records",
+            meta.dropped_frames, meta.dropped_records
+        );
+    }
+
+    // Aggregate anomalies
+    let kinds = [
+        (crate::trace::AnomalyKind::FrameSpike, "frame_spike"),
+        (crate::trace::AnomalyKind::WarningOrError, "warn_or_error"),
+        (crate::trace::AnomalyKind::LayoutChurn, "layout_churn"),
+        (crate::trace::AnomalyKind::CacheChurn, "cache_churn"),
+        (crate::trace::AnomalyKind::Fallback, "fallback"),
+        (crate::trace::AnomalyKind::Marker, "marker"),
+        (crate::trace::AnomalyKind::UserAnomaly, "user_anomaly"),
+    ];
+    let anom_parts: Vec<String> = kinds
+        .iter()
+        .filter_map(|(k, name)| {
+            let c = session.anomaly_count(*k);
+            (c > 0).then(|| format!("{name}={c}"))
+        })
+        .collect();
+    if !anom_parts.is_empty() {
+        let _ = writeln!(out, "Anomalies: {}", anom_parts.join(", "));
+    }
+
+    // Swimlane tracks
+    let custom_tracks = session.custom_swimlane_tracks();
+    if !session.swimlanes().is_empty() {
+        let custom_suffix = if custom_tracks.is_empty() {
+            String::new()
+        } else {
+            format!(" (custom: {})", custom_tracks.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "Swimlanes: {} events{custom_suffix}",
+            session.swimlanes().len()
+        );
+    }
+
+    // Optional A/B baseline diff
+    if let Some(base_sess) = baseline {
+        let diff = session.diff_against(base_sess);
+        let _ = writeln!(
+            out,
+            "\nA/B Diff vs baseline ({}):",
+            base_sess.capture().metadata.app_name
+        );
+        let _ = writeln!(
+            out,
+            "  median: {} → {} ({}) · p95: {} → {} ({})",
+            format_us_compact(diff.baseline_median_frame_us),
+            format_us_compact(diff.candidate_median_frame_us),
+            format_signed_us(diff.median_frame_delta_us),
+            format_us_compact(diff.baseline_p95_frame_us),
+            format_us_compact(diff.candidate_p95_frame_us),
+            format_signed_us(diff.p95_frame_delta_us),
+        );
+        let _ = writeln!(
+            out,
+            "  layout reuse: {:.1}% → {:.1}% · avg quad batches: {:.1} → {:.1}",
+            diff.baseline_reuse_ratio * 100.0,
+            diff.candidate_reuse_ratio * 100.0,
+            diff.baseline_avg_batches,
+            diff.candidate_avg_batches,
+        );
+        for d in diff.span_deltas.iter().take(top_spans) {
+            if d.delta_us == 0 {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "  span {}: {} → {} ({})",
+                d.name,
+                format_us_compact(d.baseline_median_us),
+                format_us_compact(d.candidate_median_us),
+                format_signed_us(d.delta_us),
+            );
+        }
+    }
+
+    // Top hotspots across all frames
+    let hotspots = session.hotspots();
+    if !hotspots.is_empty() {
+        let _ = writeln!(out, "\nTop span hotspots (by self time):");
+        for h in hotspots.iter().take(top_spans) {
+            let _ = writeln!(
+                out,
+                "  {} [{}] · self={} · total={} · calls={} · med={} · p95={} · max={}",
+                h.name,
+                h.phase.label(),
+                format_us_compact(h.self_us),
+                format_us_compact(h.total_us),
+                h.calls,
+                format_us_compact(h.median_us),
+                format_us_compact(h.p95_us),
+                format_us_compact(h.max_us),
+            );
+        }
+    }
+
+    out
+}
+
+fn format_trace_frame_detail(
+    session: &crate::trace::TraceSession,
+    frame: &crate::trace::FrameSummary,
+    span_filter: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let filter_lower = span_filter.map(str::to_lowercase);
+    let baseline = session.baseline();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Frame index={} (frame #{}) · duration={} · viewport={}×{} · dominant={}",
+        frame.frame_index,
+        frame.frame_number,
+        format_us_compact(frame.duration_us),
+        frame.viewport.0,
+        frame.viewport.1,
+        frame.dominant_phase.label(),
+    );
+
+    if let Some(diff) = frame.diff_stats {
+        let _ = writeln!(
+            out,
+            "Layout diff: reuse={:.1}% (+{} created, {} style, {} children, {} reused)",
+            diff.reuse_ratio() * 100.0,
+            diff.created,
+            diff.style_updated,
+            diff.children_updated,
+            diff.fully_reused,
+        );
+    }
+    if !frame.quad_uploads.is_empty() {
+        let instances: u32 = frame
+            .quad_uploads
+            .iter()
+            .fold(0, |acc, q| acc.saturating_add(q.instances));
+        let batches: u32 = frame
+            .quad_uploads
+            .iter()
+            .fold(0, |acc, q| acc.saturating_add(q.batches));
+        let _ = writeln!(
+            out,
+            "Quad uploads: {instances} instances across {batches} batches ({} buffers)",
+            frame.quad_uploads.len(),
+        );
+    }
+    if !frame.text_uploads.is_empty() || frame.text_cache_misses > 0 || frame.shelf_evictions > 0 {
+        let glyphs: u32 = frame
+            .text_uploads
+            .iter()
+            .fold(0, |acc, t| acc.saturating_add(t.glyphs));
+        let _ = writeln!(
+            out,
+            "Text: {glyphs} glyphs · {} cache misses · {} shelf evictions",
+            frame.text_cache_misses, frame.shelf_evictions,
+        );
+    }
+    if !frame.custom_counters.is_empty() {
+        let parts: Vec<String> = frame
+            .custom_counters
+            .iter()
+            .map(|c| match &c.unit {
+                Some(u) => format!("{}={:.2} {u}", c.name, c.value),
+                None => format!("{}={:.2}", c.name, c.value),
+            })
+            .collect();
+        let _ = writeln!(out, "Custom counters: {}", parts.join(", "));
+    }
+    if !frame.damage_rects.is_empty() {
+        let rects: Vec<String> = frame
+            .damage_rects
+            .iter()
+            .take(8)
+            .map(|[x, y, w, h]| format!("[{x:.0},{y:.0} {w:.0}×{h:.0}]"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "Damage rects ({}): {}",
+            frame.damage_rects.len(),
+            rects.join(" ")
+        );
+    }
+    if !frame.gpu_passes.is_empty() {
+        let passes: Vec<String> = frame
+            .gpu_passes
+            .iter()
+            .map(|p| format!("{}={:.0}µs", p.label, p.gpu_us))
+            .collect();
+        let _ = writeln!(out, "GPU passes: {}", passes.join(", "));
+    }
+    if !frame.anomalies.is_empty() {
+        let _ = writeln!(out, "Anomalies ({}):", frame.anomalies.len());
+        for a in frame.anomalies.iter().take(12) {
+            let vid = a.view_id.map_or(String::new(), |v| format!(" (view #{v})"));
+            let _ = writeln!(out, "  - [{:?}] {}{vid}", a.kind, a.label);
+        }
+    }
+
+    let _ = writeln!(out, "\nSpans:");
+    for span in &frame.spans {
+        if let Some(ref f) = filter_lower
+            && !span.name.to_lowercase().contains(f)
+            && !span.target.to_lowercase().contains(f)
+        {
+            continue;
+        }
+        let indent = "  ".repeat(usize::from(span.depth.min(8)));
+        let vs_med = baseline
+            .median_span_us
+            .get(&span.name)
+            .copied()
+            .filter(|&m| m > 0)
+            .map(|m| {
+                let d = i64::try_from(span.duration_us)
+                    .unwrap_or(i64::MAX)
+                    .saturating_sub(i64::try_from(m).unwrap_or(i64::MAX));
+                format!(" (vs med {})", format_signed_us(d))
+            })
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {indent}{} — {} (self {}){vs_med}",
+            span.name,
+            format_us_compact(span.duration_us),
+            format_us_compact(span.self_us),
+        );
+        for ev in span.pinned_events.iter().take(4) {
+            let _ = writeln!(
+                out,
+                "    {indent}· +{} [{}] {}",
+                format_us_compact(ev.offset_us),
+                ev.level.as_str(),
+                ev.message,
+            );
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_trace_summary_and_frame_detail_format_cleanly() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (layer, handle) = crate::trace::TraceRingLayer::new(
+            crate::trace::TraceRingConfig::default().with_app_name("mcp-test"),
+        );
+        let sub = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(sub, || {
+            let _f = tracing::trace_span!(
+                crate::trace::FRAME_SPAN_NAME,
+                frame = 1_u64,
+                width = 1280_u32,
+                height = 720_u32
+            )
+            .entered();
+            handle.mark("click submit");
+            let _s = tracing::info_span!("submit_form").entered();
+            tracing::info!(
+                lumina.counter = "pending_jobs",
+                value = 3_u64,
+                unit = "jobs"
+            );
+        });
+        let session = handle.freeze_capture().into_session();
+        let summary = format_trace_session_summary(&session, None, 5);
+        assert!(summary.contains("mcp-test"));
+        assert!(summary.contains("submit_form"));
+        assert!(summary.contains("Markers"));
+
+        let detail = format_trace_frame_detail(&session, session.frame(0).unwrap(), None);
+        assert!(detail.contains("submit_form"));
+        assert!(detail.contains("pending_jobs=3.00 jobs"));
+    }
 
     // -- BatchAction deserialization -------------------------------------------
 

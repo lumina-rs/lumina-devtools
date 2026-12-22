@@ -26,11 +26,15 @@ pub mod ring;
 pub use codec::{TRACE_FORMAT_VERSION, TRACE_MAGIC, decode_trace, encode_trace, fuzz_decode_trace};
 pub use export::{export_chrome_trace_json, write_chrome_trace_json};
 pub use index::{
-    AnomalyKind, BaselineStats, DominantPhase, FrameAnomaly, FrameSummary, GpuPassSummary,
-    IndexedEvent, IndexedSpan, LayoutDiffStats, QuadUploadRecord, StateSwimlaneEvent,
-    SwimlaneTrack, TextUploadRecord, TraceSession,
+    AnomalyKind, BaselineStats, CustomCounterSample, DominantPhase, FrameAnomaly, FrameSummary,
+    GpuPassSummary, IndexedEvent, IndexedSpan, LayoutDiffStats, QuadUploadRecord, SpanDiffEntry,
+    SpanHotspot, StateSwimlaneEvent, SwimlaneTrack, TextUploadRecord, TraceAnalyzerConfig,
+    TraceBudget, TraceDiff, TraceSession,
 };
-pub use ring::{TraceRecorderHandle, TraceRingConfig, TraceRingLayer, install_flight_recorder};
+pub use ring::{
+    FrameSpikeInfo, FrameSpikeTrigger, TraceRecorderHandle, TraceRingConfig, TraceRingLayer,
+    install_flight_recorder,
+};
 
 /// Canonical root frame span name emitted by `lumina::trace_frame_span`,
 /// `lumina::app_loop::AppLoop`, and `lumina-ui`'s app runner.
@@ -357,6 +361,176 @@ impl TraceCapture {
     #[must_use]
     pub fn into_session(self) -> TraceSession {
         TraceSession::from_capture(self)
+    }
+
+    /// Builds an indexed [`TraceSession`] using custom analyzer rules.
+    #[must_use]
+    pub fn into_session_with_config(self, config: TraceAnalyzerConfig) -> TraceSession {
+        TraceSession::from_capture_with_config(self, config)
+    }
+
+    /// Encodes and writes this capture to a `.lumina-trace` file.
+    ///
+    /// # Errors
+    /// Returns [`TraceError::Io`] if writing the file fails.
+    pub fn write_to_file(&self, path: impl AsRef<std::path::Path>) -> Result<usize, TraceError> {
+        let bytes = self.encode_bytes();
+        std::fs::write(path, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Returns a privacy-redacted clone of this capture safe to attach to
+    /// public bug reports.
+    ///
+    /// Preserves callsites (span/event names, targets, source files), field
+    /// names, timings, numeric fields, damage rects, wireframe geometry/keys,
+    /// and structural Lumina diagnostic labels (`buffer`, `pipeline`, `pass`,
+    /// `lumina.swimlane`, `lumina.counter`, `unit`) while scrubbing dynamic
+    /// event messages and arbitrary string field values to `"[redacted]"`.
+    #[must_use]
+    pub fn redact_strings(&self) -> Self {
+        const REDACTED: &str = "[redacted]";
+        const SAFE_FIELD_NAMES: &[&str] = &[
+            "buffer",
+            "pipeline",
+            "pass",
+            "lumina.swimlane",
+            "lumina.counter",
+            "lumina.anomaly",
+            "unit",
+        ];
+        const SAFE_DIAGNOSTIC_MESSAGES: &[&str] = &[
+            "Damage region marked",
+            "layout diff with text complete",
+            "layout diff complete",
+            "quad buffer upload",
+            "text buffer upload",
+            "GPU pass timing",
+            "GPU frame timing",
+            "Evicted a glyph atlas shelf",
+            "Style cache invalidated",
+        ];
+
+        let mut out = self.clone();
+        let redacted_idx = out
+            .strings
+            .iter()
+            .position(|s| s == REDACTED)
+            .unwrap_or_else(|| {
+                let idx = out.strings.len();
+                out.strings.push(REDACTED.to_owned());
+                idx
+            });
+        let redacted_u32 = u32::try_from(redacted_idx).unwrap_or(0);
+
+        let is_safe_field = |name_idx: u32| -> bool {
+            let name = self.str_at(name_idx);
+            SAFE_FIELD_NAMES.contains(&name)
+        };
+        let is_safe_message = |msg_idx: u32| -> bool {
+            let msg = self.str_at(msg_idx);
+            SAFE_DIAGNOSTIC_MESSAGES.contains(&msg)
+                || msg.starts_with("text cache miss")
+                || msg.contains("escalating to DualFilter")
+                || msg.contains("falling back to Kawase")
+        };
+
+        // Track which string indices are still referenced after redaction so
+        // unreferenced dynamic strings are also cleared from `out.strings`.
+        let mut kept = vec![false; out.strings.len()];
+        if let Some(slot) = kept.get_mut(redacted_idx) {
+            *slot = true;
+        }
+        for cs in &out.callsites {
+            for idx in [Some(cs.name), Some(cs.target), cs.file]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(i) = usize::try_from(idx)
+                    && let Some(slot) = kept.get_mut(i)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        for frame in &mut out.frames {
+            if let Some(wf) = &frame.wireframe {
+                for node in wf {
+                    for idx in [node.key, Some(node.role)].into_iter().flatten() {
+                        if let Ok(i) = usize::try_from(idx)
+                            && let Some(slot) = kept.get_mut(i)
+                        {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            for rec in &mut frame.records {
+                match rec {
+                    TraceRecord::SpanOpen { fields, .. } => {
+                        for entry in fields {
+                            if let Ok(i) = usize::try_from(entry.name)
+                                && let Some(slot) = kept.get_mut(i)
+                            {
+                                *slot = true;
+                            }
+                            if let FieldValue::Str(idx) = entry.value {
+                                if is_safe_field(entry.name) {
+                                    if let Ok(i) = usize::try_from(idx)
+                                        && let Some(slot) = kept.get_mut(i)
+                                    {
+                                        *slot = true;
+                                    }
+                                } else {
+                                    entry.value = FieldValue::Str(redacted_u32);
+                                }
+                            }
+                        }
+                    }
+                    TraceRecord::Event {
+                        message, fields, ..
+                    } => {
+                        if let Some(msg_idx) = *message {
+                            if is_safe_message(msg_idx) {
+                                if let Ok(i) = usize::try_from(msg_idx)
+                                    && let Some(slot) = kept.get_mut(i)
+                                {
+                                    *slot = true;
+                                }
+                            } else {
+                                *message = Some(redacted_u32);
+                            }
+                        }
+                        for entry in fields {
+                            if let Ok(i) = usize::try_from(entry.name)
+                                && let Some(slot) = kept.get_mut(i)
+                            {
+                                *slot = true;
+                            }
+                            if let FieldValue::Str(idx) = entry.value {
+                                if is_safe_field(entry.name) {
+                                    if let Ok(i) = usize::try_from(idx)
+                                        && let Some(slot) = kept.get_mut(i)
+                                    {
+                                        *slot = true;
+                                    }
+                                } else {
+                                    entry.value = FieldValue::Str(redacted_u32);
+                                }
+                            }
+                        }
+                    }
+                    TraceRecord::SpanClose { .. } => {}
+                }
+            }
+        }
+
+        for (i, slot) in out.strings.iter_mut().enumerate() {
+            if !kept.get(i).copied().unwrap_or(false) {
+                slot.clear();
+            }
+        }
+        out
     }
 }
 

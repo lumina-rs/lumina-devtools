@@ -91,7 +91,9 @@ pub use tracing_forwarder::{TracingFilter, TracingForwarder};
 
 #[cfg(feature = "trace-capture")]
 pub use trace::{
-    TraceCapture, TraceError, TraceRecorderHandle, TraceRingConfig, TraceRingLayer, TraceSession,
+    CustomCounterSample, FrameSpikeInfo, SpanDiffEntry, SpanHotspot, TraceAnalyzerConfig,
+    TraceBudget, TraceCapture, TraceDiff, TraceError, TraceRecorderHandle, TraceRingConfig,
+    TraceRingLayer, TraceSession,
 };
 
 // Re-export the primary WebSocket server API

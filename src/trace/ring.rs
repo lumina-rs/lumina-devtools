@@ -65,6 +65,39 @@ pub const DEFAULT_EXCLUDED_TARGET_PREFIXES: &[&str] = &[
     "notify",
 ];
 
+/// Information passed to a [`TraceRingConfig::on_frame_spike`] trigger when a
+/// frame exceeds the configured wall-time threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSpikeInfo {
+    /// Frame number of the slow frame.
+    pub frame_number: u64,
+    /// Measured wall duration of the frame in microseconds.
+    pub duration_us: u64,
+    /// Trigger threshold in microseconds.
+    pub threshold_us: u64,
+}
+
+type SpikeCallback = Arc<dyn Fn(FrameSpikeInfo, TraceCapture) + Send + Sync + 'static>;
+
+/// Automatic hitch trigger attached to [`TraceRingConfig::spike_trigger`].
+///
+/// Construct via [`TraceRingConfig::on_frame_spike`].
+#[derive(Clone)]
+pub struct FrameSpikeTrigger {
+    threshold_us: u64,
+    cooldown: std::time::Duration,
+    callback: SpikeCallback,
+}
+
+impl std::fmt::Debug for FrameSpikeTrigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameSpikeTrigger")
+            .field("threshold_us", &self.threshold_us)
+            .field("cooldown", &self.cooldown)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Configuration for [`TraceRingLayer`].
 #[derive(Debug, Clone)]
 pub struct TraceRingConfig {
@@ -85,6 +118,9 @@ pub struct TraceRingConfig {
     pub app_name: String,
     /// Target refresh rate recorded in capture metadata.
     pub target_fps: f32,
+    /// Optional automatic hitch trigger configured via
+    /// [`Self::on_frame_spike`].
+    pub spike_trigger: Option<FrameSpikeTrigger>,
 }
 
 impl Default for TraceRingConfig {
@@ -100,6 +136,7 @@ impl Default for TraceRingConfig {
             start_armed: true,
             app_name: String::from("lumina-app"),
             target_fps: 60.0,
+            spike_trigger: None,
         }
     }
 }
@@ -135,12 +172,61 @@ impl TraceRingConfig {
         self
     }
 
+    /// Sets whether the recorder starts armed immediately.
+    #[must_use]
+    pub fn with_start_armed(mut self, armed: bool) -> Self {
+        self.start_armed = armed;
+        self
+    }
+
+    /// Sets the minimum `tracing::Level` captured into the ring buffer.
+    #[must_use]
+    pub fn with_min_level(mut self, level: tracing::Level) -> Self {
+        self.min_level = level;
+        self
+    }
+
     /// Clears the default third-party target exclusions so even noisy
     /// dependency `TRACE`/`DEBUG` logs (`wgpu`, `naga`, `winit`, etc.) are
     /// recorded.
     #[must_use]
     pub fn include_all_dependencies(mut self) -> Self {
         self.excluded_target_prefixes.clear();
+        self
+    }
+
+    /// Appends an additional target prefix to suppress below `WARN` severity.
+    #[must_use]
+    pub fn exclude_target_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        if !p.is_empty() {
+            self.excluded_target_prefixes.push(p);
+        }
+        self
+    }
+
+    /// Registers an automatic hitch trigger that snapshots the ring buffer
+    /// whenever a frame exceeds `threshold_ms`, rate-limited by `cooldown`.
+    ///
+    /// The callback is invoked after releasing the ring mutex, so it is safe to
+    /// write the [`TraceCapture`] to disk or post a notification to the UI.
+    #[must_use]
+    pub fn on_frame_spike<F>(
+        mut self,
+        threshold_ms: f32,
+        cooldown: std::time::Duration,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(FrameSpikeInfo, TraceCapture) + Send + Sync + 'static,
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let threshold_us = (f64::from(threshold_ms.max(0.1)) * 1000.0) as u64;
+        self.spike_trigger = Some(FrameSpikeTrigger {
+            threshold_us,
+            cooldown,
+            callback: Arc::new(callback),
+        });
         self
     }
 }
@@ -175,6 +261,8 @@ struct RingState {
     dropped_frames: u64,
     dropped_records: u64,
     dropped_since_last_frame: u32,
+    marker_callsite_id: Option<u32>,
+    last_spike_fired: Option<Instant>,
 }
 
 impl RingState {
@@ -196,6 +284,8 @@ impl RingState {
             dropped_frames: 0,
             dropped_records: 0,
             dropped_since_last_frame: 0,
+            marker_callsite_id: None,
+            last_spike_fired: None,
         }
     }
 
@@ -309,17 +399,41 @@ impl RingState {
         self.active_frame_span_id = Some(wire_id);
     }
 
-    fn close_frame(&mut self, wire_id: u64, end_us: u64) {
+    fn close_frame(&mut self, wire_id: u64, end_us: u64) -> Option<(u64, u64)> {
         if self.active_frame_span_id == Some(wire_id)
             && let Some(mut chunk) = self.active_frame.take()
         {
             self.active_frame_span_id = None;
             chunk.end_us = end_us.max(chunk.start_us);
+            let frame_number = chunk.frame_number;
+            let frame_dur = chunk.end_us.saturating_sub(chunk.start_us);
             if chunk.wireframe.is_none() {
                 chunk.wireframe = self.pending_wireframe.take();
             }
             self.seal_frame(chunk);
+            return Some((frame_number, frame_dur));
         }
+        None
+    }
+
+    fn ensure_marker_callsite(&mut self) -> u32 {
+        if let Some(id) = self.marker_callsite_id {
+            return id;
+        }
+        let name = self.intern_str("marker");
+        let target = self.intern_str("lumina::trace::marker");
+        let id = u32::try_from(self.callsites.len()).unwrap_or(u32::MAX);
+        self.callsites.push(CallsiteInfo {
+            id,
+            name,
+            target,
+            level: TraceLevel::Info,
+            kind: CallsiteKind::Event,
+            file: None,
+            line: None,
+        });
+        self.marker_callsite_id = Some(id);
+        id
     }
 
     fn seal_frame(&mut self, chunk: FrameChunk) {
@@ -680,6 +794,80 @@ impl TraceRecorderHandle {
         Ok(bytes.len())
     }
 
+    /// Snapshots, redacts dynamic string payloads via
+    /// [`TraceCapture::redact_strings`], and encodes as `.lumina-trace` bytes.
+    #[must_use]
+    pub fn dump_redacted_to_bytes(&self) -> Vec<u8> {
+        let capture = self.freeze_capture().redact_strings();
+        encode_trace(&capture)
+    }
+
+    /// Snapshots, redacts dynamic string payloads, and writes to a `.lumina-trace` file.
+    ///
+    /// # Errors
+    /// Returns [`TraceError::Io`] if writing the file fails.
+    pub fn dump_redacted_to_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, TraceError> {
+        let bytes = self.dump_redacted_to_bytes();
+        std::fs::write(path, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Records a named user bookmark directly into the active (or next) frame.
+    ///
+    /// Markers appear as dedicated pins on the Frame Filmstrip and on the
+    /// `Markers` swimlane track in `TraceScopePanel`, regardless of the active
+    /// `tracing` filter. No-op when the recorder is disarmed.
+    pub fn mark(&self, label: impl AsRef<str>) {
+        if !self.is_armed() {
+            return;
+        }
+        let ts_us = self.elapsed_us();
+        let mut guard = lock_unpoisoned(&self.state);
+        let callsite_id = guard.ensure_marker_callsite();
+        let message = Some(guard.intern_str(label.as_ref()));
+        let key = guard.intern_str("lumina.marker");
+        let span_id = guard.active_frame_span_id;
+        guard.push_record(TraceRecord::Event {
+            span_id,
+            callsite_id,
+            ts_us,
+            message,
+            fields: vec![FieldEntry {
+                name: key,
+                value: FieldValue::Bool(true),
+            }],
+        });
+    }
+
+    /// Chains a panic hook that flushes the flight-recorder ring buffer to
+    /// `<dir>/lumina-panic-<unix_secs>.lumina-trace` before invoking any
+    /// previously installed panic hook.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_panic_dump(&self, dir: impl Into<std::path::PathBuf>) {
+        let recorder = self.clone();
+        let dir = dir.into();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("lumina-panic-{ts}.lumina-trace"));
+            recorder.set_armed(false);
+            if let Ok(bytes) = recorder.dump_to_file(&path) {
+                eprintln!(
+                    "Lumina flight-recorder panic trace saved to {} ({bytes} bytes)",
+                    path.display()
+                );
+            }
+            prev(info);
+        }));
+    }
+
     /// Attaches a compact wireframe snapshot of `tree` to the active (or next)
     /// frame chunk so offline `.lumina-trace` dumps can render spatial heatmaps.
     ///
@@ -906,13 +1094,46 @@ where
             return;
         }
         let end_us = self.timestamp_us();
-        let mut guard = lock_unpoisoned(&self.state);
-        guard.push_record(TraceRecord::SpanClose {
-            wire_id,
-            duration_us,
-        });
-        if is_frame_root {
-            guard.close_frame(wire_id, end_us);
+        let pending_spike: Option<(SpikeCallback, FrameSpikeInfo, TraceCapture)> = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.push_record(TraceRecord::SpanClose {
+                wire_id,
+                duration_us,
+            });
+            if is_frame_root {
+                let closed = guard.close_frame(wire_id, end_us);
+                if let (Some((frame_number, frame_dur)), Some(trigger)) =
+                    (closed, guard.config.spike_trigger.clone())
+                {
+                    let observed_us = frame_dur.max(duration_us);
+                    let cooled_down = guard
+                        .last_spike_fired
+                        .is_none_or(|prev| prev.elapsed() >= trigger.cooldown);
+                    if observed_us > trigger.threshold_us && cooled_down {
+                        guard.last_spike_fired = Some(Instant::now());
+                        let snapshot = guard.snapshot();
+                        Some((
+                            trigger.callback,
+                            FrameSpikeInfo {
+                                frame_number,
+                                duration_us: observed_us,
+                                threshold_us: trigger.threshold_us,
+                            },
+                            snapshot,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // Invoke spike callback strictly outside the ring mutex.
+        if let Some((cb, info, snapshot)) = pending_spike {
+            cb(info, snapshot);
         }
     }
 

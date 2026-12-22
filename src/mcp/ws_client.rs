@@ -46,6 +46,8 @@ pub enum ClientError {
     ScreenshotFailed(String),
     /// The app could not report a continuity recording.
     ContinuityFailed(String),
+    /// The app could not produce a flight-recorder trace capture.
+    TraceFailed(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -62,6 +64,9 @@ impl std::fmt::Display for ClientError {
             }
             Self::ContinuityFailed(reason) => {
                 write!(f, "app could not report continuity: {reason}")
+            }
+            Self::TraceFailed(reason) => {
+                write!(f, "app could not capture trace: {reason}")
             }
         }
     }
@@ -100,6 +105,10 @@ struct ClientState {
     pending_continuity_start: Option<oneshot::Sender<()>>,
     /// Pending continuity report (the report, or the app's reason for failing).
     pending_continuity_report: Option<oneshot::Sender<Result<ContinuityReport, String>>>,
+    /// Pending `StartTraceCapture` acknowledgement.
+    pending_trace_start: Option<oneshot::Sender<Result<(), String>>>,
+    /// Pending binary `.lumina-trace` dump (`StopTraceCapture` or `DumpTraceRing`).
+    pending_trace_dump: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
     /// Sender for streaming frame captures to a collector.
     frame_capture_tx: Option<tokio::sync::mpsc::UnboundedSender<WireFrameCapture>>,
     /// Sender for streaming tracing messages to a collector.
@@ -163,6 +172,8 @@ impl DevToolsClient {
             pending_screenshot: None,
             pending_continuity_start: None,
             pending_continuity_report: None,
+            pending_trace_start: None,
+            pending_trace_dump: None,
             frame_capture_tx: None,
             tracing_tx: None,
         }));
@@ -269,12 +280,33 @@ impl DevToolsClient {
                                     let _ = tx.send(Err(reason));
                                 }
                             }
+                            ProtocolMessage::TraceCaptureStarted => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_trace_start.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
+                            ProtocolMessage::TraceDump { trace_base64, .. } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_trace_dump.take() {
+                                    let decoded = base64::engine::general_purpose::STANDARD
+                                        .decode(trace_base64)
+                                        .map_err(|e| format!("malformed trace payload: {e}"));
+                                    let _ = tx.send(decoded);
+                                }
+                            }
+                            ProtocolMessage::TraceDumpFailed { reason } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_trace_start.take() {
+                                    let _ = tx.send(Err(reason.clone()));
+                                }
+                                if let Some(tx) = st.pending_trace_dump.take() {
+                                    let _ = tx.send(Err(reason));
+                                }
+                            }
                             ProtocolMessage::SelectionChanged { .. }
                             | ProtocolMessage::NodeStyle { .. }
                             | ProtocolMessage::NodeStyleNotFound { .. }
-                            | ProtocolMessage::TraceCaptureStarted
-                            | ProtocolMessage::TraceDump { .. }
-                            | ProtocolMessage::TraceDumpFailed { .. }
                             | ProtocolMessage::Command(_) => {}
                         }
                     }
@@ -579,6 +611,59 @@ impl DevToolsClient {
 
         Ok(messages)
     }
+
+    /// Arms and clears the remote app's binary flight-recorder ring buffer.
+    pub async fn start_trace_capture(&self) -> Result<(), ClientError> {
+        let res = self
+            .request_reply(
+                InspectorCommand::StartTraceCapture,
+                |s, tx| s.pending_trace_start = Some(tx),
+                |s| s.pending_trace_start = None,
+                |_| {
+                    Err(ClientError::ReceiveFailed(
+                        "timed out waiting for TraceCaptureStarted".into(),
+                    ))
+                },
+            )
+            .await?;
+        res.map_err(ClientError::TraceFailed)
+    }
+
+    /// Freezes the remote flight recorder and retrieves the encoded `.lumina-trace` bytes.
+    pub async fn stop_trace_capture(&self) -> Result<Vec<u8>, ClientError> {
+        let res = self
+            .request_reply_with_timeout(
+                InspectorCommand::StopTraceCapture,
+                Duration::from_secs(15),
+                |s, tx| s.pending_trace_dump = Some(tx),
+                |s| s.pending_trace_dump = None,
+                |_| {
+                    Err(ClientError::ReceiveFailed(
+                        "timed out waiting for TraceDump".into(),
+                    ))
+                },
+            )
+            .await?;
+        res.map_err(ClientError::TraceFailed)
+    }
+
+    /// Snapshots the remote flight-recorder ring buffer without clearing it first.
+    pub async fn dump_trace_ring(&self) -> Result<Vec<u8>, ClientError> {
+        let res = self
+            .request_reply_with_timeout(
+                InspectorCommand::DumpTraceRing,
+                Duration::from_secs(15),
+                |s, tx| s.pending_trace_dump = Some(tx),
+                |s| s.pending_trace_dump = None,
+                |_| {
+                    Err(ClientError::ReceiveFailed(
+                        "timed out waiting for TraceDump".into(),
+                    ))
+                },
+            )
+            .await?;
+        res.map_err(ClientError::TraceFailed)
+    }
 }
 
 /// Finds an element by ID in a widget tree, returning its snapshot.
@@ -678,6 +763,8 @@ mod tests {
                 pending_screenshot: None,
                 pending_continuity_start: None,
                 pending_continuity_report: None,
+                pending_trace_start: None,
+                pending_trace_dump: None,
                 frame_capture_tx: None,
                 tracing_tx: None,
             })),

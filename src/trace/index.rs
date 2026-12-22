@@ -60,6 +60,10 @@ pub enum AnomalyKind {
     WarningOrError,
     /// Ring buffer dropped records before this frame.
     DroppedRecords,
+    /// Named user bookmark (`TraceRecorderHandle::mark` or `lumina.marker = true`).
+    Marker,
+    /// Custom application anomaly (`lumina.anomaly = "..."`).
+    UserAnomaly,
 }
 
 /// One pin attached above a frame bar on the Frame Filmstrip.
@@ -181,6 +185,8 @@ pub struct IndexedSpan {
     pub start_offset_us: u64,
     /// Span duration in microseconds.
     pub duration_us: u64,
+    /// Exclusive self duration (total duration minus direct children, saturated at 0).
+    pub self_us: u64,
     /// Classified execution phase.
     pub phase: DominantPhase,
     /// Formatted `key = value` pairs.
@@ -202,10 +208,12 @@ pub enum SwimlaneTrack {
     RoutingAndIme,
     /// Shared-element & presence transitions.
     Transitions,
+    /// Application-defined custom swimlane (`lumina.swimlane = "..."` or `"Markers"`).
+    Custom,
 }
 
 impl SwimlaneTrack {
-    /// All tracks in display order.
+    /// All built-in tracks in display order.
     pub const ALL: [Self; 5] = [
         Self::Drag,
         Self::Overlay,
@@ -223,6 +231,7 @@ impl SwimlaneTrack {
             Self::Menu => "Menus",
             Self::RoutingAndIme => "Back / IME",
             Self::Transitions => "Transitions",
+            Self::Custom => "Custom",
         }
     }
 }
@@ -236,6 +245,8 @@ pub struct StateSwimlaneEvent {
     pub timestamp_us: u64,
     /// Subsystem swimlane track.
     pub track: SwimlaneTrack,
+    /// Custom track name when `track == SwimlaneTrack::Custom` (e.g. `"Markers"`, `"Network"`).
+    pub custom_track: Option<String>,
     /// Short pill label (e.g. `"tooltip shown"`, `"Drag: dropped"`).
     pub label: String,
     /// Additional detail summary.
@@ -244,6 +255,179 @@ pub struct StateSwimlaneEvent {
     pub view_id: Option<u64>,
     /// Correlated enclosing span ID, if present.
     pub span_id: Option<u64>,
+}
+
+impl StateSwimlaneEvent {
+    /// Display name of the swimlane track this event belongs to.
+    #[must_use]
+    pub fn track_name(&self) -> &str {
+        self.custom_track
+            .as_deref()
+            .unwrap_or_else(|| self.track.label())
+    }
+}
+
+/// Application-defined counter sample extracted from `lumina.counter = "<name>"`
+/// events (with numeric `value`, plus optional `max` and `unit` fields).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCounterSample {
+    /// Counter display name.
+    pub name: String,
+    /// Recorded numeric value.
+    pub value: f64,
+    /// Optional upper bound used to scale progress bars in viewers.
+    pub max: Option<f64>,
+    /// Optional display unit suffix (e.g. `"ms"`, `"KB"`, `"items"`).
+    pub unit: Option<String>,
+}
+
+/// Optional customization rules for [`TraceSession::from_capture_with_config`].
+#[derive(Debug, Clone, Default)]
+pub struct TraceAnalyzerConfig {
+    /// Custom `(target_prefix_or_span_substring, DominantPhase)` rules checked
+    /// before Lumina's built-in phase classifier.
+    pub custom_phase_rules: Vec<(String, DominantPhase)>,
+    /// Optional target FPS override for budget calculation.
+    pub target_fps_override: Option<f32>,
+}
+
+impl TraceAnalyzerConfig {
+    /// Classifies spans whose target or name contains `matcher` under `phase`.
+    #[must_use]
+    pub fn with_phase_rule(mut self, matcher: impl Into<String>, phase: DominantPhase) -> Self {
+        self.custom_phase_rules.push((matcher.into(), phase));
+        self
+    }
+
+    /// Overrides the target FPS used for frame-budget comparisons.
+    #[must_use]
+    pub fn with_target_fps(mut self, fps: f32) -> Self {
+        self.target_fps_override = Some(fps.max(1.0));
+        self
+    }
+}
+
+/// Aggregated span hotspot across all frames in a [`TraceSession`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanHotspot {
+    /// Span name.
+    pub name: String,
+    /// Target module path.
+    pub target: String,
+    /// Classified execution phase.
+    pub phase: DominantPhase,
+    /// Total number of invocations across the session.
+    pub calls: usize,
+    /// Sum of inclusive durations across all calls (microseconds).
+    pub total_us: u64,
+    /// Sum of exclusive self durations across all calls (microseconds).
+    pub self_us: u64,
+    /// Median inclusive duration (microseconds).
+    pub median_us: u64,
+    /// 95th-percentile inclusive duration (microseconds).
+    pub p95_us: u64,
+    /// Maximum single-call inclusive duration (microseconds).
+    pub max_us: u64,
+}
+
+/// Per-span comparison entry produced by [`TraceSession::diff_against`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanDiffEntry {
+    /// Span name.
+    pub name: String,
+    /// Baseline median duration in microseconds (`0` if absent in baseline).
+    pub baseline_median_us: u64,
+    /// Candidate median duration in microseconds (`0` if absent in candidate).
+    pub candidate_median_us: u64,
+    /// Signed delta (`candidate - baseline`) in microseconds.
+    pub delta_us: i64,
+}
+
+/// A/B comparison summary between a candidate [`TraceSession`] and a baseline
+/// [`TraceSession`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceDiff {
+    /// Baseline median frame duration in microseconds.
+    pub baseline_median_frame_us: u64,
+    /// Candidate median frame duration in microseconds.
+    pub candidate_median_frame_us: u64,
+    /// Signed median frame delta (`candidate - baseline`) in microseconds.
+    pub median_frame_delta_us: i64,
+    /// Baseline p95 frame duration in microseconds.
+    pub baseline_p95_frame_us: u64,
+    /// Candidate p95 frame duration in microseconds.
+    pub candidate_p95_frame_us: u64,
+    /// Signed p95 frame delta (`candidate - baseline`) in microseconds.
+    pub p95_frame_delta_us: i64,
+    /// Mean layout reuse ratio in baseline (`0.0..=1.0`).
+    pub baseline_reuse_ratio: f32,
+    /// Mean layout reuse ratio in candidate (`0.0..=1.0`).
+    pub candidate_reuse_ratio: f32,
+    /// Mean quad batches per frame in baseline.
+    pub baseline_avg_batches: f32,
+    /// Mean quad batches per frame in candidate.
+    pub candidate_avg_batches: f32,
+    /// Per-span median deltas sorted by largest absolute change first.
+    pub span_deltas: Vec<SpanDiffEntry>,
+}
+
+/// Performance thresholds for headless CI assertions via
+/// [`TraceSession::check_budget`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TraceBudget {
+    /// Optional upper bound on p95 frame duration in microseconds.
+    pub max_p95_frame_us: Option<u64>,
+    /// Optional upper bound on median frame duration in microseconds.
+    pub max_median_frame_us: Option<u64>,
+    /// Optional maximum number of frames with `AnomalyKind::LayoutChurn`.
+    pub max_layout_churn_frames: Option<usize>,
+    /// Optional maximum total glyph atlas shelf evictions across the capture.
+    pub max_shelf_evictions: Option<u32>,
+    /// Optional maximum count of `WARN` / `ERROR` anomalies across the capture.
+    pub max_warnings_or_errors: Option<usize>,
+}
+
+impl TraceBudget {
+    /// Sets the maximum allowed p95 frame duration in milliseconds.
+    #[must_use]
+    pub fn max_p95_ms(mut self, ms: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.max_p95_frame_us = Some((f64::from(ms.max(0.0)) * 1000.0) as u64);
+        }
+        self
+    }
+
+    /// Sets the maximum allowed median frame duration in milliseconds.
+    #[must_use]
+    pub fn max_median_ms(mut self, ms: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.max_median_frame_us = Some((f64::from(ms.max(0.0)) * 1000.0) as u64);
+        }
+        self
+    }
+
+    /// Sets the maximum allowed number of frames with layout diff churn.
+    #[must_use]
+    pub fn max_layout_churn_frames(mut self, frames: usize) -> Self {
+        self.max_layout_churn_frames = Some(frames);
+        self
+    }
+
+    /// Sets the maximum allowed glyph atlas shelf evictions across the capture.
+    #[must_use]
+    pub fn max_shelf_evictions(mut self, evictions: u32) -> Self {
+        self.max_shelf_evictions = Some(evictions);
+        self
+    }
+
+    /// Sets the maximum allowed warning/error anomalies across the capture.
+    #[must_use]
+    pub fn max_warnings_or_errors(mut self, count: usize) -> Self {
+        self.max_warnings_or_errors = Some(count);
+        self
+    }
 }
 
 /// Pre-computed summary for one frame in a [`TraceSession`].
@@ -283,6 +467,8 @@ pub struct FrameSummary {
     pub text_cache_misses: u32,
     /// Count of glyph atlas shelf evictions in this frame.
     pub shelf_evictions: u32,
+    /// Application-defined counters (`lumina.counter = "..."`) recorded in this frame.
+    pub custom_counters: Vec<CustomCounterSample>,
     /// Anomaly and interaction pins for the filmstrip.
     pub anomalies: Vec<FrameAnomaly>,
     /// Records dropped immediately before this frame.
@@ -309,16 +495,27 @@ pub struct TraceSession {
     frames: Vec<FrameSummary>,
     swimlanes: Vec<StateSwimlaneEvent>,
     baseline: BaselineStats,
+    target_fps_override: Option<f32>,
 }
 
 impl TraceSession {
     /// Builds an indexed [`TraceSession`] from a decoded or frozen [`TraceCapture`].
     #[must_use]
     pub fn from_capture(capture: TraceCapture) -> Self {
-        let budget_us = if capture.metadata.target_fps > 0.0 {
+        Self::from_capture_with_config(capture, TraceAnalyzerConfig::default())
+    }
+
+    /// Builds an indexed [`TraceSession`] with custom phase rules and/or target
+    /// FPS budget overrides.
+    #[must_use]
+    pub fn from_capture_with_config(capture: TraceCapture, config: TraceAnalyzerConfig) -> Self {
+        let effective_fps = config
+            .target_fps_override
+            .unwrap_or(capture.metadata.target_fps);
+        let budget_us = if effective_fps > 0.0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
-                (1_000_000.0 / f64::from(capture.metadata.target_fps)) as u64
+                (1_000_000.0 / f64::from(effective_fps)) as u64
             }
         } else {
             16_667
@@ -335,6 +532,7 @@ impl TraceSession {
                 chunk,
                 frame_index,
                 budget_us,
+                &config.custom_phase_rules,
                 &mut swimlanes,
                 &mut delayed_gpu_passes,
                 &mut delayed_gpu_totals,
@@ -371,6 +569,7 @@ impl TraceSession {
             frames,
             swimlanes,
             baseline,
+            target_fps_override: config.target_fps_override,
         }
     }
 
@@ -421,10 +620,13 @@ impl TraceSession {
         &self.baseline
     }
 
-    /// Target frame budget in microseconds derived from `metadata.target_fps`.
+    /// Target frame budget in microseconds derived from `metadata.target_fps`
+    /// (or [`TraceAnalyzerConfig::target_fps_override`]).
     #[must_use]
     pub fn budget_us(&self) -> u64 {
-        let fps = self.capture.metadata.target_fps;
+        let fps = self
+            .target_fps_override
+            .unwrap_or(self.capture.metadata.target_fps);
         if fps > 0.0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
@@ -434,13 +636,269 @@ impl TraceSession {
             16_667
         }
     }
+
+    /// Distinct custom swimlane track names present in this capture (in first-seen order).
+    #[must_use]
+    pub fn custom_swimlane_tracks(&self) -> Vec<String> {
+        let mut tracks = Vec::new();
+        for ev in &self.swimlanes {
+            if let Some(ref name) = ev.custom_track
+                && !tracks.contains(name)
+            {
+                tracks.push(name.clone());
+            }
+        }
+        tracks
+    }
+
+    /// Returns the slowest frame in the capture, if non-empty.
+    #[must_use]
+    pub fn worst_frame(&self) -> Option<&FrameSummary> {
+        self.frames.iter().max_by_key(|f| f.duration_us)
+    }
+
+    /// Counts total anomalies of `kind` across all frames.
+    #[must_use]
+    pub fn anomaly_count(&self, kind: AnomalyKind) -> usize {
+        self.frames
+            .iter()
+            .flat_map(|f| f.anomalies.iter())
+            .filter(|a| a.kind == kind)
+            .count()
+    }
+
+    /// Aggregates span timings across every frame in the session, sorted by
+    /// exclusive self time descending.
+    #[must_use]
+    pub fn hotspots(&self) -> Vec<SpanHotspot> {
+        struct Acc {
+            target: String,
+            phase: DominantPhase,
+            total_us: u64,
+            self_us: u64,
+            max_us: u64,
+            samples: Vec<u64>,
+        }
+        let mut map: HashMap<String, Acc> = HashMap::new();
+        for frame in &self.frames {
+            for span in &frame.spans {
+                if span.name == super::FRAME_SPAN_NAME {
+                    continue;
+                }
+                let entry = map.entry(span.name.clone()).or_insert_with(|| Acc {
+                    target: span.target.clone(),
+                    phase: span.phase,
+                    total_us: 0,
+                    self_us: 0,
+                    max_us: 0,
+                    samples: Vec::new(),
+                });
+                entry.total_us = entry.total_us.saturating_add(span.duration_us);
+                entry.self_us = entry.self_us.saturating_add(span.self_us);
+                entry.max_us = entry.max_us.max(span.duration_us);
+                entry.samples.push(span.duration_us);
+            }
+        }
+        let mut out: Vec<SpanHotspot> = map
+            .into_iter()
+            .map(|(name, mut acc)| {
+                acc.samples.sort_unstable();
+                let calls = acc.samples.len();
+                let median_us = percentile(&acc.samples, 50);
+                let p95_us = percentile(&acc.samples, 95);
+                SpanHotspot {
+                    name,
+                    target: acc.target,
+                    phase: acc.phase,
+                    calls,
+                    total_us: acc.total_us,
+                    self_us: acc.self_us,
+                    median_us,
+                    p95_us,
+                    max_us: acc.max_us,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.self_us
+                .cmp(&a.self_us)
+                .then_with(|| b.total_us.cmp(&a.total_us))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    /// Computes an A/B comparison between `self` (candidate) and `baseline`.
+    #[must_use]
+    pub fn diff_against(&self, baseline: &TraceSession) -> TraceDiff {
+        let base_med = baseline.baseline.median_frame_us;
+        let cand_med = self.baseline.median_frame_us;
+        let base_p95 = baseline.baseline.p95_frame_us;
+        let cand_p95 = self.baseline.p95_frame_us;
+
+        let mean_reuse = |frames: &[FrameSummary]| -> f32 {
+            let mut sum = 0.0_f32;
+            let mut count = 0_u32;
+            for f in frames {
+                if let Some(d) = f.diff_stats {
+                    sum += d.reuse_ratio();
+                    count += 1;
+                }
+            }
+            if count == 0 { 1.0 } else { sum / count as f32 }
+        };
+        let mean_batches = |frames: &[FrameSummary]| -> f32 {
+            if frames.is_empty() {
+                return 0.0;
+            }
+            let total: u64 = frames
+                .iter()
+                .flat_map(|f| f.quad_uploads.iter())
+                .map(|q| u64::from(q.batches))
+                .sum();
+            total as f32 / frames.len() as f32
+        };
+
+        let mut all_names: Vec<String> = baseline
+            .baseline
+            .median_span_us
+            .keys()
+            .chain(self.baseline.median_span_us.keys())
+            .cloned()
+            .collect();
+        all_names.sort();
+        all_names.dedup();
+
+        let mut span_deltas: Vec<SpanDiffEntry> = all_names
+            .into_iter()
+            .map(|name| {
+                let b = baseline
+                    .baseline
+                    .median_span_us
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(0);
+                let c = self
+                    .baseline
+                    .median_span_us
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(0);
+                let delta_us = i64::try_from(c)
+                    .unwrap_or(i64::MAX)
+                    .saturating_sub(i64::try_from(b).unwrap_or(i64::MAX));
+                SpanDiffEntry {
+                    name,
+                    baseline_median_us: b,
+                    candidate_median_us: c,
+                    delta_us,
+                }
+            })
+            .collect();
+        span_deltas.sort_by(|a, b| {
+            b.delta_us
+                .unsigned_abs()
+                .cmp(&a.delta_us.unsigned_abs())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        TraceDiff {
+            baseline_median_frame_us: base_med,
+            candidate_median_frame_us: cand_med,
+            median_frame_delta_us: i64::try_from(cand_med)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(base_med).unwrap_or(i64::MAX)),
+            baseline_p95_frame_us: base_p95,
+            candidate_p95_frame_us: cand_p95,
+            p95_frame_delta_us: i64::try_from(cand_p95)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(base_p95).unwrap_or(i64::MAX)),
+            baseline_reuse_ratio: mean_reuse(&baseline.frames),
+            candidate_reuse_ratio: mean_reuse(&self.frames),
+            baseline_avg_batches: mean_batches(&baseline.frames),
+            candidate_avg_batches: mean_batches(&self.frames),
+            span_deltas,
+        }
+    }
+
+    /// Evaluates headless CI performance assertions against `budget`.
+    ///
+    /// Returns `Ok(())` when all configured thresholds pass, or `Err(violations)`
+    /// listing every failing budget check.
+    ///
+    /// # Errors
+    /// Returns a list of human-readable violation messages when one or more
+    /// thresholds in `budget` are exceeded.
+    pub fn check_budget(&self, budget: &TraceBudget) -> Result<(), Vec<String>> {
+        let mut violations = Vec::new();
+        if let Some(max_p95) = budget.max_p95_frame_us
+            && self.baseline.p95_frame_us > max_p95
+        {
+            violations.push(format!(
+                "p95 frame time {:.2} ms exceeded budget {:.2} ms",
+                self.baseline.p95_frame_us as f64 / 1000.0,
+                max_p95 as f64 / 1000.0
+            ));
+        }
+        if let Some(max_med) = budget.max_median_frame_us
+            && self.baseline.median_frame_us > max_med
+        {
+            violations.push(format!(
+                "median frame time {:.2} ms exceeded budget {:.2} ms",
+                self.baseline.median_frame_us as f64 / 1000.0,
+                max_med as f64 / 1000.0
+            ));
+        }
+        if let Some(max_churn) = budget.max_layout_churn_frames {
+            let churn_frames = self
+                .frames
+                .iter()
+                .filter(|f| {
+                    f.anomalies
+                        .iter()
+                        .any(|a| a.kind == AnomalyKind::LayoutChurn)
+                })
+                .count();
+            if churn_frames > max_churn {
+                violations.push(format!(
+                    "{churn_frames} frames had layout churn (budget: <= {max_churn})"
+                ));
+            }
+        }
+        if let Some(max_evictions) = budget.max_shelf_evictions {
+            let total_evictions: u32 = self
+                .frames
+                .iter()
+                .fold(0, |acc, f| acc.saturating_add(f.shelf_evictions));
+            if total_evictions > max_evictions {
+                violations.push(format!(
+                    "{total_evictions} glyph atlas shelf evictions (budget: <= {max_evictions})"
+                ));
+            }
+        }
+        if let Some(max_warns) = budget.max_warnings_or_errors {
+            let count = self.anomaly_count(AnomalyKind::WarningOrError);
+            if count > max_warns {
+                violations.push(format!(
+                    "{count} warning/error trace events (budget: <= {max_warns})"
+                ));
+            }
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_frame(
     capture: &TraceCapture,
     chunk: &FrameChunk,
     frame_index: usize,
     budget_us: u64,
+    custom_phase_rules: &[(String, DominantPhase)],
     swimlanes: &mut Vec<StateSwimlaneEvent>,
     delayed_gpu_passes: &mut Vec<(u64, GpuPassSummary)>,
     delayed_gpu_totals: &mut Vec<(u64, f64)>,
@@ -454,6 +912,7 @@ fn index_frame(
     let mut text_uploads: Vec<TextUploadRecord> = Vec::new();
     let mut text_cache_misses: u32 = 0;
     let mut shelf_evictions: u32 = 0;
+    let mut custom_counters: Vec<CustomCounterSample> = Vec::new();
     let mut anomalies: Vec<FrameAnomaly> = Vec::new();
 
     if chunk.dropped_before > 0 {
@@ -480,7 +939,7 @@ fn index_frame(
                     .and_then(|&idx| spans.get(idx))
                     .map(|p| p.depth.saturating_add(1))
                     .unwrap_or(0);
-                let phase = classify_phase(name, target);
+                let phase = classify_phase_with_rules(name, target, custom_phase_rules);
                 let formatted = format_fields(capture, fields);
                 let idx = spans.len();
                 span_by_id.insert(*wire_id, idx);
@@ -493,6 +952,7 @@ fn index_frame(
                     level,
                     start_offset_us: ts_us.saturating_sub(chunk.start_us),
                     duration_us: 0,
+                    self_us: 0,
                     phase,
                     fields: formatted,
                     pinned_events: Vec::new(),
@@ -611,8 +1071,81 @@ fn index_frame(
                     });
                 }
 
-                // State-machine swimlane extraction
-                if let Some(track) = classify_swimlane(target, msg) {
+                // Zero-config user instrumentation via `lumina.*` tracing fields
+                if let Some(counter_name) = find_str(capture, fields, "lumina.counter")
+                    && let Some(value) = find_f64(capture, fields, "value")
+                {
+                    custom_counters.push(CustomCounterSample {
+                        name: counter_name.to_owned(),
+                        value,
+                        max: find_f64(capture, fields, "max"),
+                        unit: find_str(capture, fields, "unit").map(str::to_owned),
+                    });
+                }
+                if let Some(anom_label) = find_str(capture, fields, "lumina.anomaly") {
+                    let label = if anom_label.is_empty() {
+                        msg.to_owned()
+                    } else {
+                        anom_label.to_owned()
+                    };
+                    anomalies.push(FrameAnomaly {
+                        kind: AnomalyKind::UserAnomaly,
+                        label,
+                        view_id,
+                        span_id: *span_id,
+                    });
+                }
+
+                // State-machine swimlane & marker extraction
+                if find_bool(capture, fields, "lumina.marker") == Some(true) {
+                    let detail = formatted
+                        .iter()
+                        .filter(|(k, _)| k != "lumina.marker")
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    swimlanes.push(StateSwimlaneEvent {
+                        frame_index,
+                        timestamp_us: *ts_us,
+                        track: SwimlaneTrack::Custom,
+                        custom_track: Some(String::from("Markers")),
+                        label: msg.to_owned(),
+                        detail,
+                        view_id,
+                        span_id: *span_id,
+                    });
+                    anomalies.push(FrameAnomaly {
+                        kind: AnomalyKind::Marker,
+                        label: msg.to_owned(),
+                        view_id,
+                        span_id: *span_id,
+                    });
+                } else if let Some(custom_track) = find_str(capture, fields, "lumina.swimlane")
+                    && !custom_track.is_empty()
+                {
+                    let detail = formatted
+                        .iter()
+                        .filter(|(k, _)| k != "lumina.swimlane")
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    swimlanes.push(StateSwimlaneEvent {
+                        frame_index,
+                        timestamp_us: *ts_us,
+                        track: SwimlaneTrack::Custom,
+                        custom_track: Some(custom_track.to_owned()),
+                        label: msg.to_owned(),
+                        detail,
+                        view_id,
+                        span_id: *span_id,
+                    });
+                    anomalies.push(FrameAnomaly {
+                        kind: AnomalyKind::Interaction,
+                        label: format!("{custom_track}: {msg}"),
+                        view_id,
+                        span_id: *span_id,
+                    });
+                } else if let Some(track) = classify_swimlane(target, msg) {
                     let detail = formatted
                         .iter()
                         .map(|(k, v)| format!("{k}={v}"))
@@ -622,6 +1155,7 @@ fn index_frame(
                         frame_index,
                         timestamp_us: *ts_us,
                         track,
+                        custom_track: None,
                         label: msg.to_owned(),
                         detail,
                         view_id,
@@ -663,6 +1197,19 @@ fn index_frame(
                 }
             }
         }
+    }
+
+    // Compute exclusive self duration for each span (total minus direct children).
+    let mut child_dur_by_parent: HashMap<u64, u64> = HashMap::new();
+    for span in &spans {
+        if let Some(pid) = span.parent_id {
+            let entry = child_dur_by_parent.entry(pid).or_insert(0);
+            *entry = entry.saturating_add(span.duration_us);
+        }
+    }
+    for span in &mut spans {
+        let child_sum = child_dur_by_parent.get(&span.wire_id).copied().unwrap_or(0);
+        span.self_us = span.duration_us.saturating_sub(child_sum);
     }
 
     let mut duration_us = chunk.end_us.saturating_sub(chunk.start_us);
@@ -719,6 +1266,7 @@ fn index_frame(
         text_uploads,
         text_cache_misses,
         shelf_evictions,
+        custom_counters,
         anomalies,
         dropped_before: chunk.dropped_before,
         has_wireframe: chunk.wireframe.is_some(),
@@ -773,6 +1321,21 @@ fn resolve_callsite(capture: &TraceCapture, id: u32) -> (&str, &str, TraceLevel)
         Some(cs) => (capture.str_at(cs.name), capture.str_at(cs.target), cs.level),
         None => ("<unknown>", "", TraceLevel::Trace),
     }
+}
+
+fn classify_phase_with_rules(
+    name: &str,
+    target: &str,
+    custom_rules: &[(String, DominantPhase)],
+) -> DominantPhase {
+    for (matcher, phase) in custom_rules {
+        if !matcher.is_empty()
+            && (target.starts_with(matcher.as_str()) || name.contains(matcher.as_str()))
+        {
+            return *phase;
+        }
+    }
+    classify_phase(name, target)
 }
 
 fn classify_phase(name: &str, target: &str) -> DominantPhase {

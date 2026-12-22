@@ -282,6 +282,29 @@ impl DevToolsServer {
     ///
     /// [`TracingForwarder`]: crate::TracingForwarder
     pub fn start_with_tracing(&mut self) -> Result<(), DevToolsError> {
+        self.start_with_trace_config(crate::trace::TraceRingConfig {
+            start_armed: false,
+            ..crate::trace::TraceRingConfig::default()
+        })
+    }
+
+    /// Like [`start_with_tracing`](Self::start_with_tracing), using a custom
+    /// [`TraceRingConfig`](crate::trace::TraceRingConfig) for the built-in
+    /// flight recorder.
+    ///
+    /// If a recorder was already attached via
+    /// [`set_trace_recorder`](Self::set_trace_recorder) (bring-your-own
+    /// `tracing_subscriber`), this starts the WebSocket server without
+    /// re-initializing the global tracing subscriber.
+    pub fn start_with_trace_config(
+        &mut self,
+        ring_config: crate::trace::TraceRingConfig,
+    ) -> Result<(), DevToolsError> {
+        if self.trace_recorder().is_some() {
+            self.start()?;
+            info!("DevTools server started on ws://127.0.0.1:{}", self.port);
+            return Ok(());
+        }
         self.start()?;
 
         let trace_tx = match self.try_tracing_sync_sender(4096) {
@@ -296,11 +319,7 @@ impl DevToolsServer {
             self.tracing_enabled_flag(),
             self.tracing_filter(),
         );
-        let (ring_layer, ring_handle) =
-            crate::trace::TraceRingLayer::new(crate::trace::TraceRingConfig {
-                start_armed: false,
-                ..crate::trace::TraceRingConfig::default()
-            });
+        let (ring_layer, ring_handle) = crate::trace::TraceRingLayer::new(ring_config);
 
         use tracing_subscriber::Layer;
         use tracing_subscriber::layer::SubscriberExt;
