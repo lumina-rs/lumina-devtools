@@ -129,5 +129,6 @@ jobs:
           tool: cargo-deny,cargo-audit
       - run: cargo deny check
       # No --db needed here: deny.toml leaves cargo-deny on its own default
-      # path, so cargo-audit still owns ~/.cargo/advisory-db.
-      - run: cargo audit
+      # path, so cargo-audit still owns ~/.cargo/advisory-db. RUSTSEC-2026-0724
+      # (zbus 5.x) is mirrored from deny.toml while accesskit_unix / atspi pin zbus ^5.
+      - run: cargo audit --ignore RUSTSEC-2026-0724
