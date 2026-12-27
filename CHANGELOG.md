@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
 ### Added
 - **Multi-window inspection and screenshot targeting (`protocol`, `websocket`, `wasm_websocket`, `mcp`):** added `WindowSummary` (re-exported at crate root), `InspectorCommand::{ListWindows, SelectWindow}`, and `ProtocolMessage::{WindowList, WindowSelected, WindowSelectFailed}` with matching `DevToolsServer` and `WasmDevToolsClient` helpers (`set_windows`, `take_pending_window_select`, `send_window_selected`, `send_window_select_failed`) plus an automatic single-window `"primary"` fallback for existing apps. Added `list_windows` and `select_window` tools (and matching `batch` actions) plus optional `window_id` targeting on `screenshot` and `list_elements` in `lumina-mcp` while preserving `full_screen: true` OS display capture.
 
