@@ -19,6 +19,49 @@ pub use lumina::tools::{
     KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot, WidgetSnapshot,
 };
 
+/// Summary of an open application window exposed over the devtools protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WindowSummary {
+    /// Stable app-assigned window identifier (e.g. `"primary"` or `"window-2"`).
+    pub id: String,
+    /// Human-readable window title.
+    pub title: String,
+    /// Content area width in physical pixels.
+    pub width: u32,
+    /// Content area height in physical pixels.
+    pub height: u32,
+    /// Display scale factor (physical pixels per logical pixel).
+    pub scale_factor: f64,
+    /// Whether this is the application's primary window.
+    pub is_primary: bool,
+    /// Whether this window currently holds OS input focus.
+    pub is_focused: bool,
+}
+
+impl WindowSummary {
+    /// Creates a new [`WindowSummary`].
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        is_primary: bool,
+        is_focused: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            width,
+            height,
+            scale_factor,
+            is_primary,
+            is_focused,
+        }
+    }
+}
+
 /// Per-frame rendering performance data from the compositor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -529,6 +572,18 @@ define_inspector_commands! {
         /// Snapshot the current trace flight-recorder ring buffer without
         /// clearing or disarming it, answering with [`ProtocolMessage::TraceDump`].
         DumpTraceRing,
+        /// Request the list of currently open application windows and which
+        /// window is targeted by devtools. The app answers with
+        /// [`ProtocolMessage::WindowList`].
+        ListWindows,
+        /// Switch the active devtools inspection, input, and screenshot target
+        /// to the window identified by `window_id`. The app answers with
+        /// [`ProtocolMessage::WindowSelected`] or
+        /// [`ProtocolMessage::WindowSelectFailed`].
+        SelectWindow {
+            /// Stable app-assigned window ID (from [`ProtocolMessage::WindowList`]).
+            window_id: String,
+        },
     },
 }
 
@@ -670,6 +725,29 @@ pub enum ProtocolMessage {
     NodeStyleNotFound {
         /// Widget ID that could not be found.
         id: u64,
+    },
+    /// Open application windows and the active devtools target, sent in
+    /// response to [`InspectorCommand::ListWindows`].
+    WindowList {
+        /// Currently open windows reported by the app.
+        windows: Vec<WindowSummary>,
+        /// Stable ID of the window currently targeted by devtools, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_window_id: Option<String>,
+    },
+    /// Confirmation that the active devtools target switched to `window_id`,
+    /// sent in response to [`InspectorCommand::SelectWindow`].
+    WindowSelected {
+        /// Stable ID of the newly targeted window.
+        window_id: String,
+    },
+    /// Response to [`InspectorCommand::SelectWindow`] when `window_id` could
+    /// not be selected (for example, an unknown or closed window ID).
+    WindowSelectFailed {
+        /// Requested window ID that could not be selected.
+        window_id: String,
+        /// Human-readable reason the selection failed.
+        reason: String,
     },
 }
 
@@ -816,6 +894,28 @@ pub(crate) fn snapshot_with_overlays(
         mark_focused(&mut snapshot, id);
     }
     snapshot
+}
+
+/// Synthesizes a 1-window `"primary"` [`WindowSummary`] fallback from an
+/// optional renderer for single-window apps that never call `set_windows`.
+#[cfg(any(
+    feature = "websocket",
+    feature = "wasm-websocket",
+    feature = "auto-transport"
+))]
+pub(crate) fn synthesize_primary_window(renderer: Option<&lumina::Renderer>) -> WindowSummary {
+    let (width, height, scale_factor) = match renderer {
+        Some(r) => {
+            if let Some((_, _, w, h, scale)) = r.window_content_origin() {
+                (w, h, scale)
+            } else {
+                let (w, h) = r.physical_size();
+                (w, h, f64::from(r.scale_factor()))
+            }
+        }
+        None => (0, 0, 1.0),
+    };
+    WindowSummary::new("primary", "", width, height, scale_factor, true, true)
 }
 
 /// Returns `true` for commands that the host app runner consumes via
@@ -974,6 +1074,10 @@ mod tests {
             InspectorCommand::StartTraceCapture,
             InspectorCommand::StopTraceCapture,
             InspectorCommand::DumpTraceRing,
+            InspectorCommand::ListWindows,
+            InspectorCommand::SelectWindow {
+                window_id: "window-2".into(),
+            },
         ];
 
         for cmd in commands {
@@ -1479,6 +1583,100 @@ mod tests {
         {
             assert!(wire.gpu_timing.is_none());
             assert!(wire.phases[0].gpu_us.is_none());
+        }
+    }
+
+    #[test]
+    fn multi_window_commands_and_responses_round_trip_json() {
+        let list_cmd = ProtocolMessage::Command(InspectorCommand::ListWindows);
+        let list_json = serde_json::to_string(&list_cmd).unwrap();
+        assert_eq!(list_json, r#"{"type":"Command","method":"ListWindows"}"#);
+        assert!(matches!(
+            serde_json::from_str::<ProtocolMessage>(&list_json).unwrap(),
+            ProtocolMessage::Command(InspectorCommand::ListWindows)
+        ));
+
+        let select_cmd = ProtocolMessage::Command(InspectorCommand::SelectWindow {
+            window_id: "window-2".into(),
+        });
+        let select_json = serde_json::to_string(&select_cmd).unwrap();
+        assert_eq!(
+            select_json,
+            r#"{"type":"Command","method":"SelectWindow","window_id":"window-2"}"#
+        );
+        match serde_json::from_str::<ProtocolMessage>(&select_json).unwrap() {
+            ProtocolMessage::Command(InspectorCommand::SelectWindow { window_id }) => {
+                assert_eq!(window_id, "window-2");
+            }
+            other => panic!("expected SelectWindow, got {other:?}"),
+        }
+
+        let primary = WindowSummary::new("primary", "Main", 1600, 1200, 2.0, true, true);
+        let secondary = WindowSummary::new("window-2", "Inspector", 800, 1000, 2.0, false, false);
+        let window_list = ProtocolMessage::WindowList {
+            windows: vec![primary.clone(), secondary.clone()],
+            selected_window_id: Some("primary".into()),
+        };
+        let list_resp_json = serde_json::to_string(&window_list).unwrap();
+        assert!(list_resp_json.contains(r#""type":"WindowList""#));
+        assert!(list_resp_json.contains(r#""selected_window_id":"primary""#));
+        match serde_json::from_str::<ProtocolMessage>(&list_resp_json).unwrap() {
+            ProtocolMessage::WindowList {
+                windows,
+                selected_window_id,
+            } => {
+                assert_eq!(windows, vec![primary, secondary]);
+                assert_eq!(selected_window_id.as_deref(), Some("primary"));
+            }
+            other => panic!("expected WindowList, got {other:?}"),
+        }
+
+        // Absent selected_window_id is omitted on the wire and deserializes as None.
+        let empty_list = ProtocolMessage::WindowList {
+            windows: Vec::new(),
+            selected_window_id: None,
+        };
+        let empty_json = serde_json::to_string(&empty_list).unwrap();
+        assert_eq!(empty_json, r#"{"type":"WindowList","windows":[]}"#);
+        match serde_json::from_str::<ProtocolMessage>(&empty_json).unwrap() {
+            ProtocolMessage::WindowList {
+                windows,
+                selected_window_id,
+            } => {
+                assert!(windows.is_empty());
+                assert_eq!(selected_window_id, None);
+            }
+            other => panic!("expected WindowList, got {other:?}"),
+        }
+
+        let selected = ProtocolMessage::WindowSelected {
+            window_id: "window-2".into(),
+        };
+        let selected_json = serde_json::to_string(&selected).unwrap();
+        assert_eq!(
+            selected_json,
+            r#"{"type":"WindowSelected","window_id":"window-2"}"#
+        );
+        match serde_json::from_str::<ProtocolMessage>(&selected_json).unwrap() {
+            ProtocolMessage::WindowSelected { window_id } => assert_eq!(window_id, "window-2"),
+            other => panic!("expected WindowSelected, got {other:?}"),
+        }
+
+        let failed = ProtocolMessage::WindowSelectFailed {
+            window_id: "missing".into(),
+            reason: "window not found".into(),
+        };
+        let failed_json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(
+            failed_json,
+            r#"{"type":"WindowSelectFailed","window_id":"missing","reason":"window not found"}"#
+        );
+        match serde_json::from_str::<ProtocolMessage>(&failed_json).unwrap() {
+            ProtocolMessage::WindowSelectFailed { window_id, reason } => {
+                assert_eq!(window_id, "missing");
+                assert_eq!(reason, "window not found");
+            }
+            other => panic!("expected WindowSelectFailed, got {other:?}"),
         }
     }
 }

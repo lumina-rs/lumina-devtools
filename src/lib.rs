@@ -84,7 +84,7 @@ pub mod mcp;
 // Re-export protocol types at crate root for convenience
 pub use protocol::{
     InspectorCommand, KeyStability, LiveProperty, LivePropertyField, LiveStyleSnapshot,
-    ProtocolMessage, SyntheticInput, WidgetSnapshot, WireCapturePhase, WireCpuSpan,
+    ProtocolMessage, SyntheticInput, WidgetSnapshot, WindowSummary, WireCapturePhase, WireCpuSpan,
     WireDebugOverlayMode, WireDeltaUploadStats, WireFrameCapture, WireFrameProfile,
     WireGpuFrameTiming, WireGpuPassTiming, WireTextCacheStats,
 };

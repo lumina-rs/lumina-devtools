@@ -51,7 +51,9 @@ use tungstenite::Error as WsError;
 use tungstenite::{Message, WebSocket};
 
 use crate::input_replay::{self, InjectedInput};
-use crate::protocol::{InspectorCommand, ProtocolMessage, SyntheticInput, WireFrameCapture};
+use crate::protocol::{
+    InspectorCommand, ProtocolMessage, SyntheticInput, WindowSummary, WireFrameCapture,
+};
 use crate::tracing_forwarder::{TracingFilter, TracingForwarder};
 use base64::Engine;
 use lumina::layout::ViewTree;
@@ -132,6 +134,9 @@ pub struct DevToolsServer {
     /// Input received from tools, waiting for the app to replay it via
     /// [`drain_input`](Self::drain_input).
     pending_input: Mutex<VecDeque<(u64, SyntheticInput)>>,
+    /// Inbound commands pulled from `inbound_rx` but not yet processed by
+    /// `handle_commands` or `process_commands`.
+    pending_inbound: Mutex<VecDeque<InspectorCommand>>,
     /// Sequence numbers handed to the app since the last [`tick`](Self::tick);
     /// acknowledged there, once the frame that dispatched them has rendered.
     replayed_seqs: Mutex<Vec<u64>>,
@@ -139,12 +144,24 @@ pub struct DevToolsServer {
     /// `SetProperty`, `RequestSnapshot`) preserved when [`drain_input`] or
     /// [`tick`] drains the inbound command channel.
     pending_inspector_commands: Mutex<VecDeque<InspectorCommand>>,
+    /// App-reported open windows and active devtools target. `None` until the
+    /// app calls [`set_windows`](Self::set_windows) (single-window fallback).
+    windows: Mutex<Option<WindowRegistry>>,
+    /// Queued [`InspectorCommand::SelectWindow`] target IDs awaiting the app's
+    /// [`take_pending_window_select`](Self::take_pending_window_select) poll.
+    pending_window_selects: Mutex<VecDeque<String>>,
     /// The continuity recording a tool has started, sampled every
     /// [`tick`](Self::tick) until it asks for the report.
     continuity: Mutex<Option<ContinuityRecording>>,
     /// Optional binary flight-recorder handle for `StartTraceCapture`,
     /// `StopTraceCapture`, and `DumpTraceRing`.
     trace_recorder: Mutex<Option<crate::trace::TraceRecorderHandle>>,
+}
+
+/// Cached window inventory published by a multi-window app.
+struct WindowRegistry {
+    windows: Vec<WindowSummary>,
+    selected_window_id: Option<String>,
 }
 
 /// A continuity recording in progress.
@@ -173,11 +190,96 @@ impl DevToolsServer {
             tracing_filter: TracingFilter::new(),
             wake_hook: Arc::new(Mutex::new(None)),
             pending_input: Mutex::new(VecDeque::new()),
+            pending_inbound: Mutex::new(VecDeque::new()),
             replayed_seqs: Mutex::new(Vec::new()),
             pending_inspector_commands: Mutex::new(VecDeque::new()),
+            windows: Mutex::new(None),
+            pending_window_selects: Mutex::new(VecDeque::new()),
             continuity: Mutex::new(None),
             trace_recorder: Mutex::new(None),
         }
+    }
+
+    /// Publishes the app's open windows and which window is currently targeted
+    /// by devtools inspection, input, and screenshots.
+    ///
+    /// Multi-window apps call this whenever windows open, close, focus, resize,
+    /// or retitle, and whenever the active devtools target changes. Once called,
+    /// [`InspectorCommand::ListWindows`] is answered automatically from this
+    /// list, and [`InspectorCommand::SelectWindow`] requests are queued for
+    /// [`take_pending_window_select`](Self::take_pending_window_select).
+    ///
+    /// Single-window apps do not need to call this: the server automatically
+    /// synthesizes a single `"primary"` window from the active renderer.
+    pub fn set_windows(&self, windows: Vec<WindowSummary>, selected_window_id: Option<String>) {
+        *lock_unpoisoned(&self.windows) = Some(WindowRegistry {
+            windows,
+            selected_window_id,
+        });
+    }
+
+    /// Returns the next pending [`InspectorCommand::SelectWindow`] target ID
+    /// requested by a connected tool, if any.
+    ///
+    /// Multi-window apps should poll this in their event loop (before routing
+    /// devtools input or rendering a frame), switch their active devtools
+    /// target window if valid, and reply via
+    /// [`send_window_selected`](Self::send_window_selected) or
+    /// [`send_window_select_failed`](Self::send_window_select_failed).
+    pub fn take_pending_window_select(&self) -> Option<String> {
+        let has_registry = lock_unpoisoned(&self.windows).is_some();
+        if has_registry {
+            self.drain_inbound_channel();
+            let mut list_requests = 0usize;
+            let mut extracted_selects = Vec::new();
+            {
+                let mut inbound = lock_unpoisoned(&self.pending_inbound);
+                let mut retained = VecDeque::with_capacity(inbound.len());
+                while let Some(cmd) = inbound.pop_front() {
+                    match cmd {
+                        InspectorCommand::SelectWindow { window_id } => {
+                            extracted_selects.push(window_id);
+                        }
+                        InspectorCommand::ListWindows => {
+                            list_requests += 1;
+                        }
+                        other => retained.push_back(other),
+                    }
+                }
+                *inbound = retained;
+            }
+            if !extracted_selects.is_empty() {
+                lock_unpoisoned(&self.pending_window_selects).extend(extracted_selects);
+            }
+            for _ in 0..list_requests {
+                self.send_window_list(None);
+            }
+        }
+        lock_unpoisoned(&self.pending_window_selects).pop_front()
+    }
+
+    /// Acknowledges an [`InspectorCommand::SelectWindow`] request by
+    /// broadcasting [`ProtocolMessage::WindowSelected`] and updating the
+    /// cached selected window ID.
+    pub fn send_window_selected(&self, window_id: impl Into<String>) {
+        let window_id = window_id.into();
+        if let Some(reg) = lock_unpoisoned(&self.windows).as_mut() {
+            reg.selected_window_id = Some(window_id.clone());
+        }
+        self.send_message(&ProtocolMessage::WindowSelected { window_id });
+    }
+
+    /// Rejects an [`InspectorCommand::SelectWindow`] request by broadcasting
+    /// [`ProtocolMessage::WindowSelectFailed`] with a human-readable reason.
+    pub fn send_window_select_failed(
+        &self,
+        window_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.send_message(&ProtocolMessage::WindowSelectFailed {
+            window_id: window_id.into(),
+            reason: reason.into(),
+        });
     }
 
     /// Attaches an external [`TraceRecorderHandle`](crate::trace::TraceRecorderHandle)
@@ -495,26 +597,54 @@ impl DevToolsServer {
         }
     }
 
-    /// Drains and handles all pending commands internally.
-    ///
-    /// Transport/server commands (frame capture, tracing, debug overlay,
-    /// resize, input injection, screenshots, continuity) are handled
-    /// automatically. Inspector commands (`Highlight`, `Select`,
-    /// `ClearSelection`, `SetProperty`, `RequestSnapshot`) are queued so the
-    /// app can consume them via [`drain_inspector_commands`](Self::drain_inspector_commands)
-    /// or [`process_commands`](Self::process_commands) without losing them.
-    fn handle_commands(&self, mut renderer: Option<&mut lumina::Renderer>) {
+    fn send_window_list(&self, renderer: Option<&lumina::Renderer>) {
+        let (windows, selected_window_id) = match lock_unpoisoned(&self.windows).as_ref() {
+            Some(reg) => (reg.windows.clone(), reg.selected_window_id.clone()),
+            None => (
+                vec![crate::protocol::synthesize_primary_window(renderer)],
+                Some("primary".to_string()),
+            ),
+        };
+        self.send_message(&ProtocolMessage::WindowList {
+            windows,
+            selected_window_id,
+        });
+    }
+
+    /// Pulls any newly arrived commands from `inbound_rx` into `pending_inbound`.
+    fn drain_inbound_channel(&self) {
         let Some(rx) = &self.inbound_rx else { return };
 
+        let mut incoming = Vec::new();
         loop {
             match rx.try_recv() {
-                Ok(cmd) => self.handle_command(cmd, &mut renderer),
+                Ok(cmd) => incoming.push(cmd),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     warn!("DevTools command channel disconnected");
                     break;
                 }
             }
+        }
+        if !incoming.is_empty() {
+            lock_unpoisoned(&self.pending_inbound).extend(incoming);
+        }
+    }
+
+    /// Drains and handles all pending commands internally.
+    ///
+    /// Transport/server commands (frame capture, tracing, debug overlay,
+    /// resize, input injection, screenshots, continuity, multi-window queries)
+    /// are handled automatically. Inspector commands (`Highlight`, `Select`,
+    /// `ClearSelection`, `SetProperty`, `RequestSnapshot`) are queued so the
+    /// app can consume them via [`drain_inspector_commands`](Self::drain_inspector_commands)
+    /// or [`process_commands`](Self::process_commands) without losing them.
+    fn handle_commands(&self, mut renderer: Option<&mut lumina::Renderer>) {
+        self.drain_inbound_channel();
+        let cmds: Vec<InspectorCommand> =
+            lock_unpoisoned(&self.pending_inbound).drain(..).collect();
+        for cmd in cmds {
+            self.handle_command(cmd, &mut renderer);
         }
     }
 
@@ -618,6 +748,24 @@ impl DevToolsServer {
                     reason: "no trace flight recorder is attached".into(),
                 }),
             },
+            InspectorCommand::ListWindows => {
+                self.send_window_list(renderer.as_deref());
+            }
+            InspectorCommand::SelectWindow { window_id } => {
+                let has_registry = lock_unpoisoned(&self.windows).is_some();
+                if has_registry {
+                    lock_unpoisoned(&self.pending_window_selects).push_back(window_id);
+                } else if window_id == "primary" {
+                    self.send_message(&ProtocolMessage::WindowSelected { window_id });
+                } else {
+                    self.send_message(&ProtocolMessage::WindowSelectFailed {
+                        reason: format!(
+                            "unknown window \"{window_id}\" (single-window app only has \"primary\")"
+                        ),
+                        window_id,
+                    });
+                }
+            }
             InspectorCommand::Highlight { .. }
             | InspectorCommand::Select { .. }
             | InspectorCommand::ClearSelection
@@ -728,17 +876,11 @@ impl DevToolsServer {
             callback(cmd);
         }
 
-        let Some(rx) = &self.inbound_rx else { return };
-
-        loop {
-            match rx.try_recv() {
-                Ok(cmd) => callback(cmd),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    warn!("DevTools command channel disconnected");
-                    break;
-                }
-            }
+        self.drain_inbound_channel();
+        let cmds: Vec<InspectorCommand> =
+            lock_unpoisoned(&self.pending_inbound).drain(..).collect();
+        for cmd in cmds {
+            callback(cmd);
         }
     }
 
@@ -937,9 +1079,12 @@ fn server_loop(
 
         // 2. Drain outbound channel, broadcast to all clients
         while let Ok(json) = outbound_rx.try_recv() {
-            // Track the latest snapshot for new clients
+            // Track the latest snapshot for new clients; invalidate it when the
+            // active target window changes so newcomers do not see a stale tree.
             if json.contains("\"type\":\"Snapshot\"") {
                 last_snapshot = Some(json.clone());
+            } else if json.contains("\"type\":\"WindowSelected\"") {
+                last_snapshot = None;
             }
             broadcast(&mut clients, &json);
         }
@@ -1639,5 +1784,164 @@ mod tests {
             }
             other => panic!("expected TraceDump, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn list_windows_synthesizes_primary_fallback_for_single_window_apps() {
+        let (server, rx) = capturing_server();
+
+        server.handle_command(InspectorCommand::ListWindows, &mut None);
+
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            ProtocolMessage::WindowList {
+                windows,
+                selected_window_id,
+            } => {
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].id, "primary");
+                assert!(windows[0].is_primary);
+                assert!(windows[0].is_focused);
+                assert_eq!(selected_window_id.as_deref(), Some("primary"));
+            }
+            other => panic!("expected WindowList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_window_single_window_fallback_accepts_primary_and_rejects_unknown() {
+        let (server, rx) = capturing_server();
+
+        server.handle_command(
+            InspectorCommand::SelectWindow {
+                window_id: "primary".into(),
+            },
+            &mut None,
+        );
+        server.handle_command(
+            InspectorCommand::SelectWindow {
+                window_id: "window-99".into(),
+            },
+            &mut None,
+        );
+
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            ProtocolMessage::WindowSelected { window_id } if window_id == "primary"
+        ));
+        assert!(matches!(
+            &messages[1],
+            ProtocolMessage::WindowSelectFailed { window_id, reason }
+                if window_id == "window-99" && reason.contains("primary")
+        ));
+        assert_eq!(server.take_pending_window_select(), None);
+    }
+
+    #[test]
+    fn multi_window_registry_answers_list_windows_and_queues_select_window() {
+        let (server, rx) = capturing_server();
+        let w1 = WindowSummary::new("primary", "Main", 1600, 1200, 2.0, true, true);
+        let w2 = WindowSummary::new("window-2", "Inspector", 800, 1000, 2.0, false, false);
+        server.set_windows(vec![w1.clone(), w2.clone()], Some("primary".into()));
+
+        server.handle_command(InspectorCommand::ListWindows, &mut None);
+        server.handle_command(
+            InspectorCommand::SelectWindow {
+                window_id: "window-2".into(),
+            },
+            &mut None,
+        );
+
+        assert_eq!(
+            server.take_pending_window_select().as_deref(),
+            Some("window-2")
+        );
+        assert_eq!(server.take_pending_window_select(), None);
+
+        server.send_window_selected("window-2");
+        server.send_window_select_failed("ghost", "window closed");
+        server.handle_command(InspectorCommand::ListWindows, &mut None);
+
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 4);
+        match &messages[0] {
+            ProtocolMessage::WindowList {
+                windows,
+                selected_window_id,
+            } => {
+                assert_eq!(windows, &vec![w1.clone(), w2.clone()]);
+                assert_eq!(selected_window_id.as_deref(), Some("primary"));
+            }
+            other => panic!("expected initial WindowList, got {other:?}"),
+        }
+        assert!(matches!(
+            &messages[1],
+            ProtocolMessage::WindowSelected { window_id } if window_id == "window-2"
+        ));
+        assert!(matches!(
+            &messages[2],
+            ProtocolMessage::WindowSelectFailed { window_id, reason }
+                if window_id == "ghost" && reason == "window closed"
+        ));
+        match &messages[3] {
+            ProtocolMessage::WindowList {
+                windows,
+                selected_window_id,
+            } => {
+                assert_eq!(windows, &vec![w1, w2]);
+                assert_eq!(selected_window_id.as_deref(), Some("window-2"));
+            }
+            other => panic!("expected updated WindowList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn take_pending_window_select_pulls_from_inbound_channel_preserving_other_commands() {
+        let (mut server, rx) = capturing_server();
+        let (in_tx, in_rx) = mpsc::channel();
+        server.inbound_rx = Some(in_rx);
+        server.set_windows(
+            vec![
+                WindowSummary::new("primary", "Main", 1200, 800, 2.0, true, true),
+                WindowSummary::new("palette", "Palette", 400, 600, 2.0, false, false),
+            ],
+            Some("primary".into()),
+        );
+
+        in_tx.send(InspectorCommand::Highlight { id: 5 }).unwrap();
+        in_tx.send(InspectorCommand::ListWindows).unwrap();
+        in_tx
+            .send(InspectorCommand::SelectWindow {
+                window_id: "palette".into(),
+            })
+            .unwrap();
+        in_tx
+            .send(InspectorCommand::InjectInput {
+                seq: 3,
+                input: SyntheticInput::PointerMove { x: 10.0, y: 20.0 },
+            })
+            .unwrap();
+
+        // Polling before drain_input / tick extracts SelectWindow and answers ListWindows,
+        // without dropping Highlight or InjectInput.
+        assert_eq!(
+            server.take_pending_window_select().as_deref(),
+            Some("palette")
+        );
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0], ProtocolMessage::WindowList { .. }));
+
+        let injected = server.drain_input(None);
+        assert_eq!(injected.len(), 1);
+        let inspector = server.drain_inspector_commands();
+        assert_eq!(inspector.len(), 1);
+        assert!(matches!(
+            inspector[0],
+            InspectorCommand::Highlight { id: 5 }
+        ));
     }
 }

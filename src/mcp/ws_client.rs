@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 use lumina::tools::ContinuityReport;
 
 use crate::protocol::{
-    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WireFrameCapture,
+    InspectorCommand, ProtocolMessage, SyntheticInput, WidgetSnapshot, WindowSummary,
+    WireFrameCapture,
 };
 
 /// How long to wait for the app to answer a request that needs a frame.
@@ -48,6 +49,8 @@ pub enum ClientError {
     ContinuityFailed(String),
     /// The app could not produce a flight-recorder trace capture.
     TraceFailed(String),
+    /// The app rejected a window selection request (e.g. unknown or closed window ID).
+    WindowSelectFailed(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -67,6 +70,9 @@ impl std::fmt::Display for ClientError {
             }
             Self::TraceFailed(reason) => {
                 write!(f, "app could not capture trace: {reason}")
+            }
+            Self::WindowSelectFailed(reason) => {
+                write!(f, "app could not select window: {reason}")
             }
         }
     }
@@ -90,6 +96,16 @@ pub struct WindowInfo {
     pub scale_factor: f64,
 }
 
+/// Open application windows and active devtools target reported by the app.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct WindowList {
+    /// Currently open application windows.
+    pub windows: Vec<WindowSummary>,
+    /// Stable ID of the window currently targeted by devtools, if any.
+    pub selected_window_id: Option<String>,
+}
+
 struct ClientState {
     /// The most recent widget tree snapshot.
     snapshot: Option<WidgetSnapshot>,
@@ -97,6 +113,10 @@ struct ClientState {
     pending_snapshot: Option<oneshot::Sender<WidgetSnapshot>>,
     /// Pending window info request.
     pending_window_info: Option<oneshot::Sender<WindowInfo>>,
+    /// Pending `ListWindows` request.
+    pending_window_list: Option<oneshot::Sender<WindowList>>,
+    /// Pending `SelectWindow` request (selected window ID, or failure reason).
+    pending_window_select: Option<oneshot::Sender<Result<String, String>>>,
     /// Injected input awaiting its acknowledgement, keyed by sequence number.
     pending_input: HashMap<u64, oneshot::Sender<Result<(), String>>>,
     /// Pending screenshot request (PNG bytes, or the app's reason for failing).
@@ -168,6 +188,8 @@ impl DevToolsClient {
             snapshot: None,
             pending_snapshot: None,
             pending_window_info: None,
+            pending_window_list: None,
+            pending_window_select: None,
             pending_input: HashMap::new(),
             pending_screenshot: None,
             pending_continuity_start: None,
@@ -183,13 +205,16 @@ impl DevToolsClient {
         // Channel for sending messages to the WebSocket
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(32);
 
-        // Spawn task to forward outbound messages
+        // Spawn task to forward outbound messages; send a Close frame when
+        // `DevToolsClient` drops `cmd_tx` so the peer and read task shut down
+        // cleanly instead of keeping the socket open.
         let sink_handle = tokio::spawn(async move {
             while let Some(msg) = cmd_rx.recv().await {
                 if ws_sink.send(Message::Text(msg.into())).await.is_err() {
                     break;
                 }
             }
+            let _ = ws_sink.close().await;
         });
 
         // Spawn task to read inbound messages
@@ -302,6 +327,38 @@ impl DevToolsClient {
                                 }
                                 if let Some(tx) = st.pending_trace_dump.take() {
                                     let _ = tx.send(Err(reason));
+                                }
+                            }
+                            ProtocolMessage::WindowList {
+                                windows,
+                                selected_window_id,
+                            } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_window_list.take() {
+                                    let _ = tx.send(WindowList {
+                                        windows,
+                                        selected_window_id,
+                                    });
+                                }
+                            }
+                            ProtocolMessage::WindowSelected { window_id } => {
+                                let mut st = read_state.lock().await;
+                                // Invalidate the cached snapshot so subsequent queries
+                                // read the newly targeted window's widget tree.
+                                st.snapshot = None;
+                                if let Some(tx) = st.pending_window_select.take() {
+                                    let _ = tx.send(Ok(window_id));
+                                }
+                            }
+                            ProtocolMessage::WindowSelectFailed { window_id, reason } => {
+                                let mut st = read_state.lock().await;
+                                if let Some(tx) = st.pending_window_select.take() {
+                                    let detail = if reason.contains(&window_id) {
+                                        reason
+                                    } else {
+                                        format!("window \"{window_id}\": {reason}")
+                                    };
+                                    let _ = tx.send(Err(detail));
                                 }
                             }
                             ProtocolMessage::SelectionChanged { .. }
@@ -473,6 +530,43 @@ impl DevToolsClient {
             },
         )
         .await
+    }
+
+    /// Queries the app's open windows and which window is currently targeted
+    /// by devtools inspection, input, and screenshots.
+    pub async fn list_windows(&self) -> Result<WindowList, ClientError> {
+        self.request_reply(
+            InspectorCommand::ListWindows,
+            |s, tx| s.pending_window_list = Some(tx),
+            |s| s.pending_window_list = None,
+            |_| {
+                Err(ClientError::ReceiveFailed(
+                    "list_windows request timed out".into(),
+                ))
+            },
+        )
+        .await
+    }
+
+    /// Switches the active devtools inspection, input, and screenshot target
+    /// to `window_id`.
+    ///
+    /// Invalidates any cached widget snapshot on success so subsequent
+    /// snapshot queries reflect the newly targeted window.
+    pub async fn select_window(&self, window_id: impl Into<String>) -> Result<String, ClientError> {
+        let window_id = window_id.into();
+        self.request_reply(
+            InspectorCommand::SelectWindow { window_id },
+            |s, tx| s.pending_window_select = Some(tx),
+            |s| s.pending_window_select = None,
+            |_| {
+                Err(ClientError::ReceiveFailed(
+                    "select_window request timed out".into(),
+                ))
+            },
+        )
+        .await?
+        .map_err(ClientError::WindowSelectFailed)
     }
 
     /// Returns the cached snapshot, or requests one if none is cached.
@@ -759,6 +853,8 @@ mod tests {
                 snapshot: cached_snapshot,
                 pending_snapshot: None,
                 pending_window_info: None,
+                pending_window_list: None,
+                pending_window_select: None,
                 pending_input: HashMap::new(),
                 pending_screenshot: None,
                 pending_continuity_start: None,

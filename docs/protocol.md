@@ -190,6 +190,23 @@ Sent when the user selects or clears an element inside the running app (via the 
 { "type": "Screenshot", "width": 1600, "height": 1200, "png_base64": "..." }
 ```
 
+**ListWindows** / **WindowList** & **SelectWindow** / **WindowSelected** or **WindowSelectFailed** — discover all open application windows and switch which window receives snapshots, synthetic input, inspection commands, resizes, and swapchain screenshots. Single-window apps synthesize a single `"primary"` window automatically.
+
+```json
+{ "type": "Command", "method": "ListWindows" }
+{
+  "type": "WindowList",
+  "windows": [
+    { "id": "primary", "title": "Main", "width": 1600, "height": 1200, "scale_factor": 2.0, "is_primary": true, "is_focused": true },
+    { "id": "window-2", "title": "Inspector", "width": 800, "height": 1000, "scale_factor": 2.0, "is_primary": false, "is_focused": false }
+  ],
+  "selected_window_id": "primary"
+}
+{ "type": "Command", "method": "SelectWindow", "window_id": "window-2" }
+{ "type": "WindowSelected", "window_id": "window-2" }
+{ "type": "WindowSelectFailed", "window_id": "missing", "reason": "window not found" }
+```
+
 ### Profiling, Debug Overlays & Tracing
 
 **EnableFrameCapture** / **DisableFrameCapture** (Tool → App) → **FrameCapture** (App → Tool) — toggles per-frame compositor pass/GPU timing streams, including optional `profile` (`WireFrameProfile`: CPU wall time, named phase spans, damage region count/area, delta buffer upload stats, and text-cache hits/misses when built with `profiler`).

@@ -5,7 +5,7 @@
 
 use lumina_devtools::protocol::{
     InspectorCommand, LiveProperty, LivePropertyField, ProtocolMessage, SyntheticInput,
-    WireDebugOverlayMode,
+    WindowSummary, WireDebugOverlayMode,
 };
 use proptest::prelude::*;
 
@@ -138,7 +138,34 @@ fn inspector_command_strategy() -> impl Strategy<Value = InspectorCommand> {
         Just(InspectorCommand::CaptureScreenshot),
         Just(InspectorCommand::StartContinuityRecording),
         Just(InspectorCommand::StopContinuityRecording),
+        Just(InspectorCommand::ListWindows),
+        "[a-z0-9_-]{1,16}".prop_map(|window_id| InspectorCommand::SelectWindow { window_id }),
     ]
+}
+
+fn window_summary_strategy() -> impl Strategy<Value = WindowSummary> {
+    (
+        "[a-z0-9_-]{1,16}",
+        ".{0,24}",
+        any::<u32>(),
+        any::<u32>(),
+        (0.5f32..=4.0).prop_map(f64::from),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(id, title, width, height, scale_factor, is_primary, is_focused)| {
+                WindowSummary::new(
+                    id,
+                    title,
+                    width,
+                    height,
+                    scale_factor,
+                    is_primary,
+                    is_focused,
+                )
+            },
+        )
 }
 
 fn protocol_message_strategy() -> impl Strategy<Value = ProtocolMessage> {
@@ -171,6 +198,20 @@ fn protocol_message_strategy() -> impl Strategy<Value = ProtocolMessage> {
         Just(ProtocolMessage::ContinuityRecordingStarted),
         ".{0,40}".prop_map(|reason| ProtocolMessage::ContinuityFailed { reason }),
         prop::option::of(any::<u64>()).prop_map(|id| ProtocolMessage::SelectionChanged { id }),
+        (
+            prop::collection::vec(window_summary_strategy(), 0..4),
+            prop::option::of("[a-z0-9_-]{1,16}"),
+        )
+            .prop_map(
+                |(windows, selected_window_id)| ProtocolMessage::WindowList {
+                    windows,
+                    selected_window_id,
+                }
+            ),
+        "[a-z0-9_-]{1,16}".prop_map(|window_id| ProtocolMessage::WindowSelected { window_id }),
+        ("[a-z0-9_-]{1,16}", ".{0,40}").prop_map(|(window_id, reason)| {
+            ProtocolMessage::WindowSelectFailed { window_id, reason }
+        }),
     ]
 }
 

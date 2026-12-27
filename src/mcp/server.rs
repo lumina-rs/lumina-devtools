@@ -223,8 +223,23 @@ pub struct ScrollParams {
     pub target: ElementTarget,
 }
 
+/// Parameters for the `select_window` MCP tool.
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
+pub struct SelectWindowParams {
+    /// Stable window ID to target (from `list_windows`, e.g. `"primary"` or `"window-2"`).
+    pub window_id: String,
+}
+
+/// Parameters for the `list_elements` MCP tool.
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
+pub struct ListElementsParams {
+    /// Optional window ID to target before reading the widget tree (from `list_windows`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+}
+
 /// Parameters for the `screenshot` MCP tool.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ScreenshotParams {
     /// Maximum image width in pixels. The image is downscaled (preserving
     /// aspect ratio) if wider than this. Set to 0 to disable downscaling.
@@ -236,6 +251,11 @@ pub struct ScreenshotParams {
     pub format: Option<String>,
     /// Capture the full screen instead of just the app window. Default: false.
     pub full_screen: Option<bool>,
+    /// Optional window ID to select before capturing that window's swapchain
+    /// frame (from `list_windows`). Ignored when `full_screen` is `true`
+    /// (which captures the entire OS display showing all open windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
 }
 
 /// Parameters for the `resize` MCP tool.
@@ -374,6 +394,9 @@ pub enum BatchAction {
         quality: Option<u8>,
         /// Output format: `"jpeg"` (default) or `"png"`.
         format: Option<String>,
+        /// Optional window ID to select before capturing its swapchain frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
     },
     /// Wait for UI to settle.
     WaitForIdle(WaitForIdleParams),
@@ -385,7 +408,15 @@ pub enum BatchAction {
         timeout_ms: Option<u64>,
     },
     /// Get the element tree.
-    ListElements {},
+    ListElements {
+        /// Optional window ID to select before reading the element tree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+    },
+    /// List open application windows and the active devtools target.
+    ListWindows {},
+    /// Switch the active devtools target to another open window.
+    SelectWindow(SelectWindowParams),
     /// Pause execution (capped at 5000ms).
     Sleep {
         /// Milliseconds to sleep (clamped to `5000`).
@@ -427,7 +458,9 @@ fn batch_action_name(action: &BatchAction) -> &'static str {
         BatchAction::Screenshot { .. } => "screenshot",
         BatchAction::WaitForIdle(_) => "wait_for_idle",
         BatchAction::CheckContinuity { .. } => "check_continuity",
-        BatchAction::ListElements {} => "list_elements",
+        BatchAction::ListElements { .. } => "list_elements",
+        BatchAction::ListWindows {} => "list_windows",
+        BatchAction::SelectWindow(_) => "select_window",
         BatchAction::Sleep { .. } => "sleep",
     }
 }
@@ -573,16 +606,21 @@ impl LuminaMcpServer {
         client.inject_input(input).await.map_err(|e| e.to_string())
     }
 
-    /// Captures the app window as PNG.
+    /// Captures the app window as PNG, optionally selecting `window_id` first.
     ///
     /// The app reads its own frame back first — exact window content on
-    /// every platform. If it cannot (a surface without readback), the OS
-    /// captures the screen instead: cropped to the window when the app can
-    /// report its position (X11, macOS), the full screen otherwise.
-    async fn capture_window_png(&self) -> Result<Vec<u8>, String> {
+    /// every platform. If `window_id` is explicitly specified and rejected by
+    /// the app (e.g. unknown window ID), returns that error immediately rather
+    /// than falling back to OS capture. Otherwise, if swapchain readback fails,
+    /// the OS captures the screen instead: cropped to the window when the app
+    /// can report its position (X11, macOS), the full screen otherwise.
+    async fn capture_window_png(&self, window_id: Option<&str>) -> Result<Vec<u8>, String> {
         let mut failures = Vec::new();
         let region = {
             let client = self.connected_client().await?;
+            if let Some(id) = window_id {
+                client.select_window(id).await.map_err(|e| e.to_string())?;
+            }
             match client.capture_screenshot().await {
                 Ok(png) => return Ok(png),
                 Err(e) => failures.push(format!("app frame readback: {e}")),
@@ -685,9 +723,10 @@ impl LuminaMcpServer {
                 max_width,
                 quality,
                 format,
+                window_id,
             } => {
                 // Always the window (no full_screen in batch).
-                let png = match self.capture_window_png().await {
+                let png = match self.capture_window_png(window_id.as_deref()).await {
                     Ok(png) => png,
                     Err(e) => return BatchStepResult::Error(format!("screenshot failed: {e}")),
                 };
@@ -717,16 +756,48 @@ impl LuminaMcpServer {
                 Err(e) => BatchStepResult::Error(e),
             },
 
-            BatchAction::ListElements {} => {
+            BatchAction::ListElements { window_id } => {
                 let client = match self.connected_client().await {
                     Ok(c) => c,
                     Err(e) => return BatchStepResult::Error(e),
                 };
+                if let Some(id) = window_id.as_deref()
+                    && let Err(e) = client.select_window(id).await
+                {
+                    return BatchStepResult::Error(format!(
+                        "failed to select window \"{id}\": {e}"
+                    ));
+                }
                 match client.get_snapshot().await {
                     Ok(snapshot) => {
                         BatchStepResult::Text(format!("\n{}", format_tree(&snapshot, 0)))
                     }
                     Err(e) => BatchStepResult::Error(format!("failed to get tree: {e}")),
+                }
+            }
+
+            BatchAction::ListWindows {} => {
+                let client = match self.connected_client().await {
+                    Ok(c) => c,
+                    Err(e) => return BatchStepResult::Error(e),
+                };
+                match client.list_windows().await {
+                    Ok(list) => BatchStepResult::Text(format!("\n{}", format_window_list(&list))),
+                    Err(e) => BatchStepResult::Error(format!("failed to list windows: {e}")),
+                }
+            }
+
+            BatchAction::SelectWindow(params) => {
+                let client = match self.connected_client().await {
+                    Ok(c) => c,
+                    Err(e) => return BatchStepResult::Error(e),
+                };
+                match client.select_window(&params.window_id).await {
+                    Ok(id) => BatchStepResult::Text(format!("selected window \"{id}\"")),
+                    Err(e) => BatchStepResult::Error(format!(
+                        "failed to select window \"{}\": {e}",
+                        params.window_id
+                    )),
                 }
             }
 
@@ -1076,6 +1147,49 @@ impl LuminaMcpServer {
             None => format!("scrolled dx={dx}, dy={dy}"),
         })
     }
+}
+
+fn format_window_list(list: &ws_client::WindowList) -> String {
+    use std::fmt::Write as _;
+
+    if list.windows.is_empty() {
+        return "No open windows reported.".to_string();
+    }
+
+    let selected = list.selected_window_id.as_deref().unwrap_or("none");
+    let mut out = format!(
+        "Windows ({} open, active target: {selected}):\n",
+        list.windows.len()
+    );
+    for w in &list.windows {
+        let _ = write!(out, "- {}", w.id);
+        if w.is_primary {
+            out.push_str(" [primary]");
+        }
+        if w.is_focused {
+            out.push_str(" [focused]");
+        }
+        if list.selected_window_id.as_deref() == Some(w.id.as_str()) {
+            out.push_str(" [selected]");
+        }
+        if !w.title.is_empty() {
+            let _ = write!(out, " \"{}\"", w.title);
+        }
+        if w.width > 0 && w.height > 0 && w.scale_factor > 0.0 && w.scale_factor.is_finite() {
+            let lw = f64::from(w.width) / w.scale_factor;
+            let lh = f64::from(w.height) / w.scale_factor;
+            let _ = writeln!(
+                out,
+                " {}x{} @ {:.2}x ({lw:.0}x{lh:.0} logical)",
+                w.width, w.height, w.scale_factor
+            );
+        } else if w.scale_factor > 0.0 && w.scale_factor.is_finite() {
+            let _ = writeln!(out, " {}x{} @ {:.2}x", w.width, w.height, w.scale_factor);
+        } else {
+            let _ = writeln!(out, " {}x{}", w.width, w.height);
+        }
+    }
+    out
 }
 
 fn format_tree(node: &WidgetSnapshot, indent: usize) -> String {
@@ -1634,13 +1748,46 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded/focused), and bounds"
+        description = "List all open application windows with their stable IDs, titles, physical/logical dimensions, scale factors, primary/focus flags, and which window is currently targeted by devtools inspection, input, and screenshots."
     )]
-    async fn list_elements(&self) -> String {
+    async fn list_windows(&self) -> String {
         let client = match self.connected_client().await {
             Ok(c) => c,
             Err(e) => return format!("Error: {e}"),
         };
+        match client.list_windows().await {
+            Ok(list) => format_window_list(&list),
+            Err(e) => format!("Failed to list windows: {e}"),
+        }
+    }
+
+    #[tool(
+        description = "Switch the active devtools inspection, input, and screenshot target to another open window by its stable window_id (from list_windows). Subsequent list_elements, click, drag, hover, type_text, press_key, scroll, resize, and screenshot calls target this window."
+    )]
+    async fn select_window(&self, Parameters(params): Parameters<SelectWindowParams>) -> String {
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
+        };
+        match client.select_window(&params.window_id).await {
+            Ok(id) => format!("Selected window \"{id}\""),
+            Err(e) => format!("Failed to select window \"{}\": {e}", params.window_id),
+        }
+    }
+
+    #[tool(
+        description = "Get the widget tree showing all elements with IDs, type badges, accessibility labels, text content, state flags (disabled/selected/checked/expanded/focused), and bounds. Pass optional `window_id` to switch to and inspect a specific open window."
+    )]
+    async fn list_elements(&self, Parameters(params): Parameters<ListElementsParams>) -> String {
+        let client = match self.connected_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {e}"),
+        };
+        if let Some(id) = params.window_id.as_deref()
+            && let Err(e) = client.select_window(id).await
+        {
+            return format!("Failed to select window \"{id}\": {e}");
+        }
         match client.get_snapshot().await {
             Ok(snapshot) => format_tree(&snapshot, 0),
             Err(e) => format!("Failed to get tree: {e}"),
@@ -1700,7 +1847,7 @@ impl LuminaMcpServer {
     }
 
     #[tool(
-        description = "Capture a screenshot and return it as an image. By default captures the app window (read back from the app's own frame, so it works on any display server), downscaled to 800px wide, as JPEG quality 75. Use full_screen=true to capture the entire display through the OS. Set max_width=0 to disable downscaling. Set format=\"png\" for lossless output."
+        description = "Capture a screenshot and return it as an image. By default captures the active app window (read back from the app's own swapchain frame, so it works on any display server), downscaled to 800px wide, as JPEG quality 75. Pass `window_id` (from list_windows) to target a specific open window before capturing its swapchain frame. Use full_screen=true to capture the entire OS display showing all open windows side by side. Set max_width=0 to disable downscaling. Set format=\"png\" for lossless output."
     )]
     async fn screenshot(
         &self,
@@ -1711,7 +1858,7 @@ impl LuminaMcpServer {
                 .await
                 .map_err(|e| e.to_string())
         } else {
-            self.capture_window_png().await
+            self.capture_window_png(params.window_id.as_deref()).await
         };
 
         let result = png.and_then(|png| {
@@ -2054,10 +2201,11 @@ impl LuminaMcpServer {
 impl ServerHandler for LuminaMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "MCP server for Lumina UI apps. Tools: launch, connect, listen, list_elements, \
-                 click, drag, hover, type_text, press_key, scroll, resize, screenshot, \
-                 wait_for_idle, check_continuity, get_frame_stats, set_debug_overlay, \
-                 get_tracing_snapshot, capture_trace, summarize_trace, inspect_trace_frame, batch.",
+            "MCP server for Lumina UI apps. Tools: launch, connect, listen, list_windows, \
+                 select_window, list_elements, click, drag, hover, type_text, press_key, scroll, \
+                 resize, screenshot, wait_for_idle, check_continuity, get_frame_stats, \
+                 set_debug_overlay, get_tracing_snapshot, capture_trace, summarize_trace, \
+                 inspect_trace_frame, batch.",
         )
     }
 }
@@ -2627,10 +2775,12 @@ mod tests {
                 max_width,
                 quality,
                 format,
+                window_id,
             } => {
                 assert_eq!(max_width, None);
                 assert_eq!(quality, None);
                 assert_eq!(format, None);
+                assert_eq!(window_id, None);
             }
             _ => panic!("expected Screenshot"),
         }
@@ -2638,17 +2788,19 @@ mod tests {
 
     #[test]
     fn deserialize_screenshot_with_options() {
-        let json = r#"{"action": "screenshot", "max_width": 1200, "quality": 90, "format": "png"}"#;
+        let json = r#"{"action": "screenshot", "max_width": 1200, "quality": 90, "format": "png", "window_id": "window-2"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
         match action {
             BatchAction::Screenshot {
                 max_width,
                 quality,
                 format,
+                window_id,
             } => {
                 assert_eq!(max_width, Some(1200));
                 assert_eq!(quality, Some(90));
                 assert_eq!(format.as_deref(), Some("png"));
+                assert_eq!(window_id.as_deref(), Some("window-2"));
             }
             _ => panic!("expected Screenshot"),
         }
@@ -2705,7 +2857,8 @@ mod tests {
     async fn check_continuity_wraps_only_an_interaction() {
         let server = LuminaMcpServer::new();
         for not_an_interaction in [
-            BatchAction::ListElements {},
+            BatchAction::ListElements { window_id: None },
+            BatchAction::ListWindows {},
             BatchAction::WaitForIdle(WaitForIdleParams { timeout_ms: None }),
             BatchAction::CheckContinuity {
                 interaction: Box::new(BatchAction::PressKey(PressKeyParams {
@@ -2727,7 +2880,19 @@ mod tests {
     fn deserialize_list_elements() {
         let json = r#"{"action": "list_elements"}"#;
         let action: BatchAction = serde_json::from_str(json).unwrap();
-        assert!(matches!(action, BatchAction::ListElements {}));
+        assert!(matches!(
+            action,
+            BatchAction::ListElements { window_id: None }
+        ));
+
+        let targeted = r#"{"action": "list_elements", "window_id": "window-2"}"#;
+        let action: BatchAction = serde_json::from_str(targeted).unwrap();
+        assert!(matches!(
+            action,
+            BatchAction::ListElements {
+                window_id: Some(ref id)
+            } if id == "window-2"
+        ));
     }
 
     #[test]
@@ -2882,6 +3047,7 @@ mod tests {
                     max_width: None,
                     quality: None,
                     format: None,
+                    window_id: None,
                 },
                 "screenshot",
             ),
@@ -2889,7 +3055,17 @@ mod tests {
                 BatchAction::WaitForIdle(WaitForIdleParams::default()),
                 "wait_for_idle",
             ),
-            (BatchAction::ListElements {}, "list_elements"),
+            (
+                BatchAction::ListElements { window_id: None },
+                "list_elements",
+            ),
+            (BatchAction::ListWindows {}, "list_windows"),
+            (
+                BatchAction::SelectWindow(SelectWindowParams {
+                    window_id: "primary".into(),
+                }),
+                "select_window",
+            ),
             (BatchAction::Sleep { ms: 100 }, "sleep"),
         ];
 
@@ -3235,7 +3411,9 @@ mod tests {
         });
 
         // Drive tab #1 via MCP tools.
-        let tree_text = server.list_elements().await;
+        let tree_text = server
+            .list_elements(Parameters(ListElementsParams::default()))
+            .await;
         assert!(tree_text.contains("Submit"), "tree: {tree_text}");
 
         let click_text = server
@@ -3255,6 +3433,7 @@ mod tests {
                 max_width: Some(0),
                 quality: None,
                 format: Some("png".into()),
+                window_id: None,
             }))
             .await
             .expect("screenshot call");
@@ -3298,12 +3477,229 @@ mod tests {
             }
         });
 
-        let reloaded_text = server.list_elements().await;
+        let reloaded_text = server
+            .list_elements(Parameters(ListElementsParams::default()))
+            .await;
         assert!(
             reloaded_text.contains("Reloaded"),
             "reloaded tree: {reloaded_text}"
         );
         let _ = tab2.await;
         server.stop_listener().await;
+    }
+
+    #[test]
+    fn screenshot_params_accept_optional_window_id() {
+        let default_params: ScreenshotParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_params.window_id, None);
+        assert_eq!(default_params.full_screen, None);
+
+        let targeted: ScreenshotParams =
+            serde_json::from_str(r#"{"window_id": "window-2", "format": "png"}"#).unwrap();
+        assert_eq!(targeted.window_id.as_deref(), Some("window-2"));
+        assert_eq!(targeted.format.as_deref(), Some("png"));
+
+        let schema = serde_json::to_value(schemars::schema_for!(ScreenshotParams)).unwrap();
+        let props = schema["properties"]
+            .as_object()
+            .expect("ScreenshotParams properties");
+        assert!(props.contains_key("window_id"), "{schema}");
+        assert!(props.contains_key("full_screen"), "{schema}");
+    }
+
+    #[test]
+    fn format_window_list_shows_flags_titles_and_dimensions() {
+        use crate::protocol::WindowSummary;
+
+        let list = ws_client::WindowList {
+            windows: vec![
+                WindowSummary::new("primary", "Main", 1600, 1200, 2.0, true, true),
+                WindowSummary::new("window-2", "Inspector", 800, 1000, 2.0, false, false),
+            ],
+            selected_window_id: Some("window-2".into()),
+        };
+        let rendered = format_window_list(&list);
+        assert!(rendered.contains("Windows (2 open, active target: window-2):"));
+        assert!(rendered.contains(
+            "- primary [primary] [focused] \"Main\" 1600x1200 @ 2.00x (800x600 logical)"
+        ));
+        assert!(
+            rendered
+                .contains("- window-2 [selected] \"Inspector\" 800x1000 @ 2.00x (400x500 logical)")
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_window_mcp_tools_list_select_inspect_and_screenshot_target_window() {
+        use crate::protocol::{InspectorCommand, ProtocolMessage, WindowSummary};
+        use base64::Engine;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let server = LuminaMcpServer::new();
+        let listen_msg = server
+            .listen(Parameters(ListenParams {
+                port: Some(0),
+                host: Some("127.0.0.1".into()),
+                wait: Some(false),
+                timeout_secs: None,
+            }))
+            .await;
+        assert!(listen_msg.starts_with("Listening on ws://127.0.0.1:"));
+        let url = server.ws_url.lock().await.clone();
+
+        let app_task = tokio::spawn(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("app connect");
+
+            let windows = vec![
+                WindowSummary::new("primary", "Editor", 1600, 1200, 2.0, true, true),
+                WindowSummary::new("palette", "Colors", 600, 800, 2.0, false, false),
+            ];
+            let mut active = "primary".to_string();
+
+            let make_tree = |label: &str| {
+                let mut root = WidgetSnapshot::default();
+                root.id = 1;
+                root.type_name = "Label".into();
+                root.display_label = label.into();
+                root.label = Some(label.into());
+                root.bounds = [0.0, 0.0, 200.0, 40.0];
+                root
+            };
+
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::write_buffer_with_format(
+                &mut png_bytes,
+                &[0, 128, 255, 255],
+                1,
+                1,
+                image::ColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .expect("encode 1x1 png");
+            let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+            let mut screenshot_targets = Vec::new();
+
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let msg: ProtocolMessage = serde_json::from_str(&text).expect("parse cmd");
+                let reply = match msg {
+                    ProtocolMessage::Command(InspectorCommand::ListWindows) => {
+                        Some(ProtocolMessage::WindowList {
+                            windows: windows.clone(),
+                            selected_window_id: Some(active.clone()),
+                        })
+                    }
+                    ProtocolMessage::Command(InspectorCommand::SelectWindow { window_id }) => {
+                        if windows.iter().any(|w| w.id == window_id) {
+                            active = window_id.clone();
+                            Some(ProtocolMessage::WindowSelected { window_id })
+                        } else {
+                            Some(ProtocolMessage::WindowSelectFailed {
+                                window_id,
+                                reason: "window not found".into(),
+                            })
+                        }
+                    }
+                    ProtocolMessage::Command(InspectorCommand::RequestSnapshot) => {
+                        let label = if active == "palette" {
+                            "Color Swatch"
+                        } else {
+                            "Editor Canvas"
+                        };
+                        Some(ProtocolMessage::Snapshot {
+                            root: make_tree(label),
+                        })
+                    }
+                    ProtocolMessage::Command(InspectorCommand::CaptureScreenshot) => {
+                        screenshot_targets.push(active.clone());
+                        Some(ProtocolMessage::Screenshot {
+                            width: 1,
+                            height: 1,
+                            png_base64: png_b64.clone(),
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    let json = serde_json::to_string(&reply).expect("serialize reply");
+                    ws.send(Message::Text(json.into()))
+                        .await
+                        .expect("send reply");
+                }
+            }
+            screenshot_targets
+        });
+
+        let list_text = server.list_windows().await;
+        assert!(
+            list_text.contains("Windows (2 open, active target: primary):"),
+            "{list_text}"
+        );
+        assert!(list_text.contains("palette"), "{list_text}");
+
+        // Initial tree comes from primary.
+        let primary_tree = server
+            .list_elements(Parameters(ListElementsParams::default()))
+            .await;
+        assert!(primary_tree.contains("Editor Canvas"), "{primary_tree}");
+
+        // Unknown window returns a clear error.
+        let bad_select = server
+            .select_window(Parameters(SelectWindowParams {
+                window_id: "nonexistent".into(),
+            }))
+            .await;
+        assert!(
+            bad_select.contains("Failed to select window"),
+            "{bad_select}"
+        );
+        assert!(bad_select.contains("window not found"), "{bad_select}");
+
+        // Selecting palette invalidates cached primary snapshot so list_elements reads palette.
+        let ok_select = server
+            .select_window(Parameters(SelectWindowParams {
+                window_id: "palette".into(),
+            }))
+            .await;
+        assert_eq!(ok_select, "Selected window \"palette\"");
+
+        let palette_tree = server
+            .list_elements(Parameters(ListElementsParams::default()))
+            .await;
+        assert!(palette_tree.contains("Color Swatch"), "{palette_tree}");
+
+        // Screenshot with explicit window_id switches back to primary before capturing.
+        let shot = server
+            .screenshot(Parameters(ScreenshotParams {
+                window_id: Some("primary".into()),
+                format: Some("png".into()),
+                max_width: Some(0),
+                ..Default::default()
+            }))
+            .await
+            .expect("screenshot primary");
+        assert_ne!(shot.is_error, Some(true), "shot error: {shot:?}");
+
+        // Screenshot with unknown window_id returns an error immediately (no OS fallback).
+        let bad_shot = server
+            .screenshot(Parameters(ScreenshotParams {
+                window_id: Some("missing".into()),
+                ..Default::default()
+            }))
+            .await
+            .expect("screenshot missing");
+        assert_eq!(
+            bad_shot.is_error,
+            Some(true),
+            "expected error: {bad_shot:?}"
+        );
+
+        // Disconnect cleanly so app_task finishes and returns captured targets.
+        server.stop_listener().await;
+        *server.ws_client.lock().await = None;
+        let targets = app_task.await.expect("app task join");
+        assert_eq!(targets, vec!["primary".to_string()]);
     }
 }

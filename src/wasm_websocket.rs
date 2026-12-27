@@ -48,8 +48,8 @@ use web_time::Instant;
 
 use crate::input_replay::{self, InjectedInput};
 use crate::protocol::{
-    InspectorCommand, ProtocolMessage, SyntheticInput, WireFrameCapture, is_inspector_command,
-    snapshot_with_overlays,
+    InspectorCommand, ProtocolMessage, SyntheticInput, WindowSummary, WireFrameCapture,
+    is_inspector_command, snapshot_with_overlays, synthesize_primary_window,
 };
 
 /// Default WebSocket port that Lumina Builder's browser listener binds to.
@@ -225,6 +225,11 @@ struct ContinuityRecording {
     stop_requested: bool,
 }
 
+struct WindowRegistry {
+    windows: Vec<WindowSummary>,
+    selected_window_id: Option<String>,
+}
+
 struct ClientInner {
     url: String,
     socket: Option<WebSocket>,
@@ -238,6 +243,8 @@ struct ClientInner {
     pending_inspector_commands: VecDeque<InspectorCommand>,
     pending_input: VecDeque<(u64, SyntheticInput)>,
     replayed_acks: Vec<u64>,
+    windows: Option<WindowRegistry>,
+    pending_window_selects: VecDeque<String>,
     continuity: Option<ContinuityRecording>,
     frame_capture_enabled: bool,
     wake_hook: Option<Rc<dyn Fn()>>,
@@ -259,6 +266,8 @@ impl ClientInner {
             pending_inspector_commands: VecDeque::new(),
             pending_input: VecDeque::new(),
             replayed_acks: Vec::new(),
+            windows: None,
+            pending_window_selects: VecDeque::new(),
             continuity: None,
             frame_capture_enabled: false,
             wake_hook: None,
@@ -279,6 +288,7 @@ impl ClientInner {
         self.frame_capture_enabled = false;
         self.pending_input.clear();
         self.replayed_acks.clear();
+        self.pending_window_selects.clear();
         self.continuity = None;
     }
 
@@ -352,6 +362,71 @@ impl WasmDevToolsClient {
     /// Returns a clone of the attached trace recorder handle, if configured.
     pub fn trace_recorder(&self) -> Option<crate::trace::TraceRecorderHandle> {
         self.inner.borrow().trace_recorder.clone()
+    }
+
+    /// Publishes the app's open windows and which window is currently targeted
+    /// by devtools inspection, input, and screenshots.
+    ///
+    /// Mirrors `DevToolsServer::set_windows` so `lumina-ui`'s unified
+    /// `DevToolsHandle` compiles identically on desktop and `wasm32`.
+    pub fn set_windows(&self, windows: Vec<WindowSummary>, selected_window_id: Option<String>) {
+        self.inner.borrow_mut().windows = Some(WindowRegistry {
+            windows,
+            selected_window_id,
+        });
+    }
+
+    /// Returns the next pending [`InspectorCommand::SelectWindow`] target ID
+    /// requested by the connected tool, if any.
+    pub fn take_pending_window_select(&self) -> Option<String> {
+        let (list_requests, next_select) = {
+            let mut inner = self.inner.borrow_mut();
+            let mut list_requests = 0usize;
+            if inner.windows.is_some() {
+                let mut retained = VecDeque::with_capacity(inner.pending_inbound.len());
+                while let Some(cmd) = inner.pending_inbound.pop_front() {
+                    match cmd {
+                        InspectorCommand::SelectWindow { window_id } => {
+                            inner.pending_window_selects.push_back(window_id);
+                        }
+                        InspectorCommand::ListWindows => {
+                            list_requests += 1;
+                        }
+                        other => retained.push_back(other),
+                    }
+                }
+                inner.pending_inbound = retained;
+            }
+            (list_requests, inner.pending_window_selects.pop_front())
+        };
+        for _ in 0..list_requests {
+            self.send_window_list(None);
+        }
+        next_select
+    }
+
+    /// Acknowledges an [`InspectorCommand::SelectWindow`] request by sending
+    /// [`ProtocolMessage::WindowSelected`] and updating the cached selected
+    /// window ID.
+    pub fn send_window_selected(&self, window_id: impl Into<String>) {
+        let window_id = window_id.into();
+        if let Some(reg) = self.inner.borrow_mut().windows.as_mut() {
+            reg.selected_window_id = Some(window_id.clone());
+        }
+        self.send_message(&ProtocolMessage::WindowSelected { window_id });
+    }
+
+    /// Rejects an [`InspectorCommand::SelectWindow`] request by sending
+    /// [`ProtocolMessage::WindowSelectFailed`] with a human-readable reason.
+    pub fn send_window_select_failed(
+        &self,
+        window_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.send_message(&ProtocolMessage::WindowSelectFailed {
+            window_id: window_id.into(),
+            reason: reason.into(),
+        });
     }
 
     /// Returns the WebSocket URL this client connects to.
@@ -553,6 +628,20 @@ impl WasmDevToolsClient {
         }
     }
 
+    fn send_window_list(&self, renderer: Option<&lumina::Renderer>) {
+        let (windows, selected_window_id) = match self.inner.borrow().windows.as_ref() {
+            Some(reg) => (reg.windows.clone(), reg.selected_window_id.clone()),
+            None => (
+                vec![synthesize_primary_window(renderer)],
+                Some("primary".to_string()),
+            ),
+        };
+        self.send_message(&ProtocolMessage::WindowList {
+            windows,
+            selected_window_id,
+        });
+    }
+
     fn handle_commands(&self, renderer: &mut Option<&mut lumina::Renderer>) {
         let cmds: Vec<InspectorCommand> = {
             let mut inner = self.inner.borrow_mut();
@@ -691,6 +780,27 @@ impl WasmDevToolsClient {
                     None => self.send_message(&ProtocolMessage::TraceDumpFailed {
                         reason: "no trace flight recorder is attached".into(),
                     }),
+                }
+            }
+            InspectorCommand::ListWindows => {
+                self.send_window_list(renderer.as_deref());
+            }
+            InspectorCommand::SelectWindow { window_id } => {
+                let has_registry = self.inner.borrow().windows.is_some();
+                if has_registry {
+                    self.inner
+                        .borrow_mut()
+                        .pending_window_selects
+                        .push_back(window_id);
+                } else if window_id == "primary" {
+                    self.send_message(&ProtocolMessage::WindowSelected { window_id });
+                } else {
+                    self.send_message(&ProtocolMessage::WindowSelectFailed {
+                        reason: format!(
+                            "unknown window \"{window_id}\" (single-window app only has \"primary\")"
+                        ),
+                        window_id,
+                    });
                 }
             }
             other if is_inspector_command(&other) => {
@@ -1021,5 +1131,51 @@ mod tests {
             .enqueue_inbound_json(r#"{"type":"Command","method":"StopContinuityRecording"}"#);
         client.tick(&tree, None);
         assert!(client.inner.borrow().continuity.is_none());
+    }
+
+    #[test]
+    fn multi_window_helpers_queue_and_update_selected_window() {
+        let client = WasmDevToolsClient::new("ws://127.0.0.1:9229");
+        client.set_windows(
+            vec![
+                WindowSummary::new("primary", "Web App", 1280, 720, 2.0, true, true),
+                WindowSummary::new("panel", "Panel", 400, 600, 2.0, false, false),
+            ],
+            Some("primary".into()),
+        );
+
+        {
+            let mut inner = client.inner.borrow_mut();
+            assert!(inner.enqueue_inbound_json(
+                r#"{"type":"Command","method":"SelectWindow","window_id":"panel"}"#
+            ));
+            assert!(
+                inner.enqueue_inbound_json(r#"{"type":"Command","method":"Highlight","id":9}"#)
+            );
+        }
+
+        assert_eq!(
+            client.take_pending_window_select().as_deref(),
+            Some("panel")
+        );
+        assert_eq!(client.take_pending_window_select(), None);
+
+        client.send_window_selected("panel");
+        assert_eq!(
+            client
+                .inner
+                .borrow()
+                .windows
+                .as_ref()
+                .and_then(|w| w.selected_window_id.as_deref()),
+            Some("panel")
+        );
+
+        let inspector = client.drain_inspector_commands();
+        assert_eq!(inspector.len(), 1);
+        assert!(matches!(
+            inspector[0],
+            InspectorCommand::Highlight { id: 9 }
+        ));
     }
 }
