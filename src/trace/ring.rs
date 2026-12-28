@@ -68,6 +68,7 @@ pub const DEFAULT_EXCLUDED_TARGET_PREFIXES: &[&str] = &[
 /// Information passed to a [`TraceRingConfig::on_frame_spike`] trigger when a
 /// frame exceeds the configured wall-time threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameSpikeInfo {
     /// Frame number of the slow frame.
     pub frame_number: u64,
@@ -100,6 +101,7 @@ impl std::fmt::Debug for FrameSpikeTrigger {
 
 /// Configuration for [`TraceRingLayer`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TraceRingConfig {
     /// Maximum approximate memory held by sealed frames in the ring buffer.
     pub max_bytes: usize,
@@ -142,6 +144,21 @@ impl Default for TraceRingConfig {
 }
 
 impl TraceRingConfig {
+    /// Builds a ring configuration by mutating [`Self::default`] in `f`.
+    #[must_use]
+    pub fn build(f: impl FnOnce(&mut Self)) -> Self {
+        let mut value = Self::default();
+        f(&mut value);
+        value
+    }
+
+    /// Returns a modified copy of this ring configuration by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+
     /// Creates a config with the given ring buffer size in mebibytes (clamped
     /// to at least 1 MiB).
     #[must_use]

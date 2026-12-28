@@ -362,6 +362,7 @@ pub struct InspectTraceFrameParams {
 /// One step inside a [`BatchParams`] sequence.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BatchAction {
     /// Click on an element by ID, label, or coordinates.
     Click(ClickParams),

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Errors from screenshot capture.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ScreenshotError {
     /// The platform has no supported screenshot tool.
     UnsupportedPlatform,

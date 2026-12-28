@@ -12,6 +12,7 @@ use super::{FieldEntry, FieldValue, FrameChunk, TraceCapture, TraceLevel, TraceR
 
 /// Dominant execution phase for coloring a bar on the Frame Filmstrip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DominantPhase {
     /// Input handling (`ViewTree::handle_window_event`, `Engine::update`).
     Input,
@@ -45,6 +46,7 @@ impl DominantPhase {
 /// Classification for anomaly / interaction pins plotted above the Frame
 /// Filmstrip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AnomalyKind {
     /// Discrete user interaction or widget state transition.
     Interaction,
@@ -68,6 +70,7 @@ pub enum AnomalyKind {
 
 /// One pin attached above a frame bar on the Frame Filmstrip.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameAnomaly {
     /// Pin category (drives icon/color).
     pub kind: AnomalyKind,
@@ -81,6 +84,7 @@ pub struct FrameAnomaly {
 
 /// Layout tree diff counters parsed from `view_tree_diff*` events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LayoutDiffStats {
     /// Newly created Taffy nodes.
     pub created: u32,
@@ -116,6 +120,7 @@ impl LayoutDiffStats {
 
 /// One GPU pass timing sample aligned to the frame that produced it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GpuPassSummary {
     /// GPU pass label (e.g. `"shape_pass"`, `"blur_h"`, `"composite"`).
     pub label: String,
@@ -125,6 +130,7 @@ pub struct GpuPassSummary {
 
 /// One quad buffer upload record emitted by `compositor::diagnostics`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct QuadUploadRecord {
     /// Buffer name (`"background"`, `"foreground"`, `"rtt"`, etc.).
     pub buffer: String,
@@ -140,6 +146,7 @@ pub struct QuadUploadRecord {
 
 /// One text buffer upload record emitted by `compositor::diagnostics`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TextUploadRecord {
     /// Text pipeline (`"plain"`, `"styled"`, `"vibrant"`, `"sdf"`).
     pub pipeline: String,
@@ -149,6 +156,7 @@ pub struct TextUploadRecord {
 
 /// Point event pinned onto its enclosing span in the flamegraph.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct IndexedEvent {
     /// Microseconds relative to the enclosing frame's start.
     pub offset_us: u64,
@@ -168,6 +176,7 @@ pub struct IndexedEvent {
 
 /// One span bar ready for hierarchical flamegraph rendering.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct IndexedSpan {
     /// Monotonic span ID.
     pub wire_id: u64,
@@ -197,6 +206,7 @@ pub struct IndexedSpan {
 
 /// Subsystem swimlane category for discrete UI state-machine events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SwimlaneTrack {
     /// `DragInteraction` lifecycle.
     Drag,
@@ -238,6 +248,7 @@ impl SwimlaneTrack {
 
 /// One discrete state transition plotted on the State-Machine Swimlanes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StateSwimlaneEvent {
     /// Index into [`TraceSession::frames`].
     pub frame_index: usize,
@@ -270,6 +281,7 @@ impl StateSwimlaneEvent {
 /// Application-defined counter sample extracted from `lumina.counter = "<name>"`
 /// events (with numeric `value`, plus optional `max` and `unit` fields).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct CustomCounterSample {
     /// Counter display name.
     pub name: String,
@@ -283,6 +295,7 @@ pub struct CustomCounterSample {
 
 /// Optional customization rules for [`TraceSession::from_capture_with_config`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TraceAnalyzerConfig {
     /// Custom `(target_prefix_or_span_substring, DominantPhase)` rules checked
     /// before Lumina's built-in phase classifier.
@@ -292,6 +305,21 @@ pub struct TraceAnalyzerConfig {
 }
 
 impl TraceAnalyzerConfig {
+    /// Builds an analyzer configuration by mutating [`Self::default`] in `f`.
+    #[must_use]
+    pub fn build(f: impl FnOnce(&mut Self)) -> Self {
+        let mut value = Self::default();
+        f(&mut value);
+        value
+    }
+
+    /// Returns a modified copy of this analyzer configuration by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+
     /// Classifies spans whose target or name contains `matcher` under `phase`.
     #[must_use]
     pub fn with_phase_rule(mut self, matcher: impl Into<String>, phase: DominantPhase) -> Self {
@@ -309,6 +337,7 @@ impl TraceAnalyzerConfig {
 
 /// Aggregated span hotspot across all frames in a [`TraceSession`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SpanHotspot {
     /// Span name.
     pub name: String,
@@ -332,6 +361,7 @@ pub struct SpanHotspot {
 
 /// Per-span comparison entry produced by [`TraceSession::diff_against`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpanDiffEntry {
     /// Span name.
     pub name: String,
@@ -346,6 +376,7 @@ pub struct SpanDiffEntry {
 /// A/B comparison summary between a candidate [`TraceSession`] and a baseline
 /// [`TraceSession`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TraceDiff {
     /// Baseline median frame duration in microseconds.
     pub baseline_median_frame_us: u64,
@@ -374,6 +405,7 @@ pub struct TraceDiff {
 /// Performance thresholds for headless CI assertions via
 /// [`TraceSession::check_budget`].
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct TraceBudget {
     /// Optional upper bound on p95 frame duration in microseconds.
     pub max_p95_frame_us: Option<u64>,
@@ -388,6 +420,21 @@ pub struct TraceBudget {
 }
 
 impl TraceBudget {
+    /// Builds a trace budget by mutating [`Self::default`] in `f`.
+    #[must_use]
+    pub fn build(f: impl FnOnce(&mut Self)) -> Self {
+        let mut value = Self::default();
+        f(&mut value);
+        value
+    }
+
+    /// Returns a modified copy of this trace budget by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+
     /// Sets the maximum allowed p95 frame duration in milliseconds.
     #[must_use]
     pub fn max_p95_ms(mut self, ms: f32) -> Self {
@@ -432,6 +479,7 @@ impl TraceBudget {
 
 /// Pre-computed summary for one frame in a [`TraceSession`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FrameSummary {
     /// Index into `TraceCapture::frames`.
     pub frame_index: usize,
@@ -479,6 +527,7 @@ pub struct FrameSummary {
 
 /// Rolling median quiet-frame baseline used by the Flamegraph ghost-diff lens.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct BaselineStats {
     /// Median frame duration in microseconds.
     pub median_frame_us: u64,

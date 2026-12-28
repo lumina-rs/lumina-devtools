@@ -7,6 +7,7 @@ use tokio::time::sleep;
 
 /// Errors from launching apps.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LaunchError {
     /// The lumina project directory was not found.
     ProjectNotFound(PathBuf),

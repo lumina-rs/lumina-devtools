@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- **SemVer hygiene sweep (`#[non_exhaustive]` across `trace/*` and `mcp`):**
+  - Marked all `trace/*` configuration, enum, record, and summary types `#[non_exhaustive]`: `TraceRingConfig`, `TraceAnalyzerConfig`, `TraceBudget`, `DominantPhase`, `AnomalyKind`, `SwimlaneTrack`, `FrameAnomaly`, `LayoutDiffStats`, `GpuPassSummary`, `QuadUploadRecord`, `TextUploadRecord`, `IndexedEvent`, `IndexedSpan`, `StateSwimlaneEvent`, `CustomCounterSample`, `SpanHotspot`, `SpanDiffEntry`, `TraceDiff`, `FrameSummary`, `BaselineStats`, `FrameSpikeInfo`, `CallsiteInfo`, `FieldEntry`, `WireframeNode`, `FrameChunk`, and `TraceCapture`.
+  - Added ergonomic `build(impl FnOnce(&mut Self)) -> Self` and `with(mut self, impl FnOnce(&mut Self)) -> Self` helpers on `TraceRingConfig`, `TraceAnalyzerConfig`, `TraceBudget`, and `TraceCaptureMetadata`, plus `new(...)` / `with(...)` constructors on `CallsiteInfo`, `FieldEntry`, `WireframeNode`, `FrameChunk`, and `TraceCapture`.
+  - Marked `mcp` errors (`LaunchError`, `ScreenshotError`) and `BatchAction` `#[non_exhaustive]` (`pub mod mcp` remains `#[doc(hidden)]`).
+
 ## [0.3.1] - 2026-12-27
 
 ### Added

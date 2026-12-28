@@ -187,10 +187,9 @@ fn ring_captures_full_frame_hierarchy_and_indexes_all_lenses() {
 
 #[test]
 fn ring_eviction_caps_memory_and_tracks_drops() {
-    let cfg = TraceRingConfig {
-        max_bytes: 4096, // tight cap to force eviction
-        ..TraceRingConfig::default()
-    };
+    let cfg = TraceRingConfig::build(|c| {
+        c.max_bytes = 4096; // tight cap to force eviction
+    });
     let (layer, handle) = TraceRingLayer::new(cfg);
     let subscriber = tracing_subscriber::registry().with(layer);
 
@@ -227,10 +226,9 @@ fn ring_eviction_caps_memory_and_tracks_drops() {
 
 #[test]
 fn disarmed_recorder_ignores_new_events() {
-    let cfg = TraceRingConfig {
-        start_armed: false,
-        ..TraceRingConfig::default()
-    };
+    let cfg = TraceRingConfig::build(|c| {
+        c.start_armed = false;
+    });
     let (layer, handle) = TraceRingLayer::new(cfg);
     let subscriber = tracing_subscriber::registry().with(layer);
 
@@ -275,53 +273,44 @@ fn decoder_rejects_corrupt_and_truncated_payloads_cleanly() {
     ));
 
     // Truncate every prefix of a valid capture and ensure clean error, never panic.
-    let capture = TraceCapture {
-        metadata: TraceCaptureMetadata::default(),
-        strings: vec![
+    let capture = TraceCapture::new(
+        TraceCaptureMetadata::default(),
+        vec![
             "lumina.frame".into(),
             "lumina::engine".into(),
             "Root".into(),
         ],
-        callsites: vec![CallsiteInfo {
-            id: 0,
-            name: 0,
-            target: 1,
-            level: TraceLevel::Trace,
-            kind: CallsiteKind::Span,
-            file: None,
-            line: Some(12),
-        }],
-        frames: vec![FrameChunk {
-            frame_number: 1,
-            start_us: 100,
-            end_us: 2500,
-            viewport: (1280, 720),
-            dropped_before: 0,
-            records: vec![
-                TraceRecord::SpanOpen {
-                    wire_id: 1,
-                    parent_id: None,
-                    callsite_id: 0,
-                    ts_us: 100,
-                    fields: vec![FieldEntry {
-                        name: 0,
-                        value: FieldValue::Rect([1.0, 2.0, 3.0, 4.0]),
-                    }],
-                },
-                TraceRecord::SpanClose {
-                    wire_id: 1,
-                    duration_us: 2400,
-                },
-            ],
-            wireframe: Some(vec![WireframeNode {
-                view_id: 1,
-                parent_id: None,
-                key: Some(0),
-                role: 2,
-                bounds: [0.0, 0.0, 1280.0, 720.0],
-            }]),
-        }],
-    };
+        vec![
+            CallsiteInfo::new(0, 0, 1, TraceLevel::Trace, CallsiteKind::Span)
+                .with(|c| c.line = Some(12)),
+        ],
+        vec![
+            FrameChunk::new(
+                1,
+                100,
+                2500,
+                (1280, 720),
+                vec![
+                    TraceRecord::SpanOpen {
+                        wire_id: 1,
+                        parent_id: None,
+                        callsite_id: 0,
+                        ts_us: 100,
+                        fields: vec![FieldEntry::new(0, FieldValue::Rect([1.0, 2.0, 3.0, 4.0]))],
+                    },
+                    TraceRecord::SpanClose {
+                        wire_id: 1,
+                        duration_us: 2400,
+                    },
+                ],
+            )
+            .with(|f| {
+                f.wireframe = Some(vec![
+                    WireframeNode::new(1, 2, [0.0, 0.0, 1280.0, 720.0]).with(|w| w.key = Some(0)),
+                ]);
+            }),
+        ],
+    );
     let encoded = encode_trace(&capture);
     for len in 0..encoded.len() {
         assert!(decode_trace(&encoded[..len]).is_err());
@@ -346,16 +335,17 @@ proptest! {
         view_id in any::<u64>(),
         rect in proptest::array::uniform4(-10_000.0_f32..10_000.0_f32),
     ) {
-        let mut metadata = TraceCaptureMetadata::default();
-        metadata.app_name = "prop-app".into();
-        metadata.platform = "test".into();
-        metadata.target_fps = 120.0;
-        metadata.viewport = (1920, 1080);
-        metadata.dropped_records = 3;
-        metadata.dropped_frames = 1;
-        let capture = TraceCapture {
+        let metadata = TraceCaptureMetadata::build(|m| {
+            m.app_name = "prop-app".into();
+            m.platform = "test".into();
+            m.target_fps = 120.0;
+            m.viewport = (1920, 1080);
+            m.dropped_records = 3;
+            m.dropped_frames = 1;
+        });
+        let capture = TraceCapture::new(
             metadata,
-            strings: vec![
+            vec![
                 "lumina.frame".into(),
                 "lumina::engine".into(),
                 "i".into(),
@@ -364,46 +354,43 @@ proptest! {
                 "v".into(),
                 "r".into(),
             ],
-            callsites: vec![CallsiteInfo {
-                id: 0,
-                name: 0,
-                target: 1,
-                level: TraceLevel::Debug,
-                kind: CallsiteKind::Span,
-                file: Some(1),
-                line: Some(42),
-            }],
-            frames: vec![FrameChunk {
-                frame_number: frame_num,
-                start_us,
-                end_us: start_us + dur_us,
-                viewport: (1920, 1080),
-                dropped_before: 2,
-                records: vec![
-                    TraceRecord::SpanOpen {
-                        wire_id: 1,
-                        parent_id: None,
-                        callsite_id: 0,
-                        ts_us: start_us,
-                        fields: vec![
-                            FieldEntry { name: 2, value: FieldValue::I64(i_val) },
-                            FieldEntry { name: 3, value: FieldValue::U64(u_val) },
-                            FieldEntry { name: 4, value: FieldValue::Bool(b_val) },
-                            FieldEntry { name: 5, value: FieldValue::ViewId(view_id) },
-                            FieldEntry { name: 6, value: FieldValue::Rect(rect) },
-                        ],
-                    },
-                    TraceRecord::SpanClose { wire_id: 1, duration_us: dur_us },
-                ],
-                wireframe: Some(vec![WireframeNode {
-                    view_id,
-                    parent_id: None,
-                    key: Some(0),
-                    role: 1,
-                    bounds: rect,
-                }]),
-            }],
-        };
+            vec![
+                CallsiteInfo::new(0, 0, 1, TraceLevel::Debug, CallsiteKind::Span).with(|c| {
+                    c.file = Some(1);
+                    c.line = Some(42);
+                }),
+            ],
+            vec![
+                FrameChunk::new(
+                    frame_num,
+                    start_us,
+                    start_us + dur_us,
+                    (1920, 1080),
+                    vec![
+                        TraceRecord::SpanOpen {
+                            wire_id: 1,
+                            parent_id: None,
+                            callsite_id: 0,
+                            ts_us: start_us,
+                            fields: vec![
+                                FieldEntry::new(2, FieldValue::I64(i_val)),
+                                FieldEntry::new(3, FieldValue::U64(u_val)),
+                                FieldEntry::new(4, FieldValue::Bool(b_val)),
+                                FieldEntry::new(5, FieldValue::ViewId(view_id)),
+                                FieldEntry::new(6, FieldValue::Rect(rect)),
+                            ],
+                        },
+                        TraceRecord::SpanClose { wire_id: 1, duration_us: dur_us },
+                    ],
+                )
+                .with(|f| {
+                    f.dropped_before = 2;
+                    f.wireframe = Some(vec![
+                        WireframeNode::new(view_id, 1, rect).with(|w| w.key = Some(0)),
+                    ]);
+                }),
+            ],
+        );
 
         let bytes = encode_trace(&capture);
         let decoded = decode_trace(&bytes).expect("round-trip decode failed");
@@ -570,12 +557,13 @@ fn redact_strings_scrubs_user_payloads_while_preserving_diagnostics() {
 #[test]
 fn hotspots_ab_diff_and_ci_budget_checks() {
     let make_capture = |span_dur_us: u64, created_nodes: u32| -> TraceSession {
-        let mut metadata = TraceCaptureMetadata::default();
-        metadata.app_name = "bench".to_owned();
-        metadata.target_fps = 60.0;
-        let capture = TraceCapture {
+        let metadata = TraceCaptureMetadata::build(|m| {
+            m.app_name = "bench".to_owned();
+            m.target_fps = 60.0;
+        });
+        let capture = TraceCapture::new(
             metadata,
-            strings: vec![
+            vec![
                 FRAME_SPAN_NAME.to_owned(),
                 "lumina".to_owned(),
                 "render_list".to_owned(),
@@ -583,42 +571,17 @@ fn hotspots_ab_diff_and_ci_budget_checks() {
                 "created".to_owned(),
                 "fully_reused".to_owned(),
             ],
-            callsites: vec![
-                CallsiteInfo {
-                    id: 0,
-                    name: 0,
-                    target: 1,
-                    level: TraceLevel::Trace,
-                    kind: CallsiteKind::Span,
-                    file: None,
-                    line: None,
-                },
-                CallsiteInfo {
-                    id: 1,
-                    name: 2,
-                    target: 1,
-                    level: TraceLevel::Debug,
-                    kind: CallsiteKind::Span,
-                    file: None,
-                    line: None,
-                },
-                CallsiteInfo {
-                    id: 2,
-                    name: 3,
-                    target: 1,
-                    level: TraceLevel::Debug,
-                    kind: CallsiteKind::Event,
-                    file: None,
-                    line: None,
-                },
+            vec![
+                CallsiteInfo::new(0, 0, 1, TraceLevel::Trace, CallsiteKind::Span),
+                CallsiteInfo::new(1, 2, 1, TraceLevel::Debug, CallsiteKind::Span),
+                CallsiteInfo::new(2, 3, 1, TraceLevel::Debug, CallsiteKind::Event),
             ],
-            frames: vec![FrameChunk {
-                frame_number: 1,
-                start_us: 0,
-                end_us: span_dur_us + 500,
-                viewport: (1280, 720),
-                dropped_before: 0,
-                records: vec![
+            vec![FrameChunk::new(
+                1,
+                0,
+                span_dur_us + 500,
+                (1280, 720),
+                vec![
                     TraceRecord::SpanOpen {
                         wire_id: 1,
                         parent_id: None,
@@ -639,14 +602,8 @@ fn hotspots_ab_diff_and_ci_budget_checks() {
                         ts_us: 150,
                         message: Some(3),
                         fields: vec![
-                            FieldEntry {
-                                name: 4,
-                                value: FieldValue::U64(u64::from(created_nodes)),
-                            },
-                            FieldEntry {
-                                name: 5,
-                                value: FieldValue::U64(100),
-                            },
+                            FieldEntry::new(4, FieldValue::U64(u64::from(created_nodes))),
+                            FieldEntry::new(5, FieldValue::U64(100)),
                         ],
                     },
                     TraceRecord::SpanClose {
@@ -658,9 +615,8 @@ fn hotspots_ab_diff_and_ci_budget_checks() {
                         duration_us: span_dur_us + 500,
                     },
                 ],
-                wireframe: None,
-            }],
-        };
+            )],
+        );
         capture.into_session()
     };
 

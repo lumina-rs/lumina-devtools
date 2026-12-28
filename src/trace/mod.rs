@@ -158,6 +158,7 @@ impl TraceLevel {
 
 /// Interned callsite metadata stored once per unique tracing callsite.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CallsiteInfo {
     /// Unique callsite identifier (`0..callsites.len()`).
     pub id: u32,
@@ -173,6 +174,35 @@ pub struct CallsiteInfo {
     pub file: Option<u32>,
     /// Optional source line number.
     pub line: Option<u32>,
+}
+
+impl CallsiteInfo {
+    /// Creates callsite metadata with optional source location unset.
+    #[must_use]
+    pub const fn new(
+        id: u32,
+        name: u32,
+        target: u32,
+        level: TraceLevel,
+        kind: CallsiteKind,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            target,
+            level,
+            kind,
+            file: None,
+            line: None,
+        }
+    }
+
+    /// Returns a modified copy of this callsite metadata by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
 }
 
 /// Typed field value stored inside a binary trace record.
@@ -197,11 +227,20 @@ pub enum FieldValue {
 
 /// Key/value field attached to a span or event.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FieldEntry {
     /// Interned field name index into [`TraceCapture::strings`].
     pub name: u32,
     /// Typed value.
     pub value: FieldValue,
+}
+
+impl FieldEntry {
+    /// Creates a key/value field entry.
+    #[must_use]
+    pub const fn new(name: u32, value: FieldValue) -> Self {
+        Self { name, value }
+    }
 }
 
 /// One structured record inside a [`FrameChunk`].
@@ -245,6 +284,7 @@ pub enum TraceRecord {
 
 /// Compact layout box captured for offline spatial heatmap overlays.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct WireframeNode {
     /// Numeric `lumina::ViewId`.
     pub view_id: u64,
@@ -258,11 +298,33 @@ pub struct WireframeNode {
     pub bounds: [f32; 4],
 }
 
+impl WireframeNode {
+    /// Creates a wireframe node with `parent_id` and `key` unset.
+    #[must_use]
+    pub const fn new(view_id: u64, role: u32, bounds: [f32; 4]) -> Self {
+        Self {
+            view_id,
+            parent_id: None,
+            key: None,
+            role,
+            bounds,
+        }
+    }
+
+    /// Returns a modified copy of this wireframe node by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+}
+
 /// Self-contained per-frame chunk of trace records.
 ///
 /// The exact same framing unit is used inside `.lumina-trace` files and by
 /// any future live binary tailer.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FrameChunk {
     /// Frame number (from `lumina.frame` / `Frame::present` or synthetic index).
     pub frame_number: u64,
@@ -278,6 +340,35 @@ pub struct FrameChunk {
     pub records: Vec<TraceRecord>,
     /// Optional wireframe keyframe captured for this frame's layout.
     pub wireframe: Option<Vec<WireframeNode>>,
+}
+
+impl FrameChunk {
+    /// Creates a frame chunk with `dropped_before = 0` and no wireframe snapshot.
+    #[must_use]
+    pub const fn new(
+        frame_number: u64,
+        start_us: u64,
+        end_us: u64,
+        viewport: (u32, u32),
+        records: Vec<TraceRecord>,
+    ) -> Self {
+        Self {
+            frame_number,
+            start_us,
+            end_us,
+            viewport,
+            dropped_before: 0,
+            records,
+            wireframe: None,
+        }
+    }
+
+    /// Returns a modified copy of this frame chunk by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
 }
 
 /// Top-level metadata describing a captured session.
@@ -311,8 +402,26 @@ impl Default for TraceCaptureMetadata {
     }
 }
 
+impl TraceCaptureMetadata {
+    /// Builds capture metadata by mutating [`Self::default`] in `f`.
+    #[must_use]
+    pub fn build(f: impl FnOnce(&mut Self)) -> Self {
+        let mut value = Self::default();
+        f(&mut value);
+        value
+    }
+
+    /// Returns a modified copy of this metadata by applying `f`.
+    #[must_use]
+    pub fn with(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+}
+
 /// A complete, self-contained `.lumina-trace` capture.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TraceCapture {
     /// Capture session metadata and drop counters.
     pub metadata: TraceCaptureMetadata,
@@ -325,6 +434,22 @@ pub struct TraceCapture {
 }
 
 impl TraceCapture {
+    /// Creates a trace capture from its top-level sections.
+    #[must_use]
+    pub const fn new(
+        metadata: TraceCaptureMetadata,
+        strings: Vec<String>,
+        callsites: Vec<CallsiteInfo>,
+        frames: Vec<FrameChunk>,
+    ) -> Self {
+        Self {
+            metadata,
+            strings,
+            callsites,
+            frames,
+        }
+    }
+
     /// Encodes this capture into the binary `.lumina-trace` v1 format.
     #[must_use]
     pub fn encode_bytes(&self) -> Vec<u8> {
