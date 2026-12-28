@@ -8,7 +8,7 @@ homepage = "https://lumina-rs.org"
 repository = "https://github.com/lumina-rs/lumina-devtools"
 keywords = ["ui", "lumina", "devtools", "inspector", "debugging"]
 categories = ["gui", "development-tools::debugging"]
-rust-version = "1.94"
+rust-version = "1.96"
 # Keep internal config, CI, agent instructions, and local docs out of the
 # published crates.io tarball.
 exclude = [
